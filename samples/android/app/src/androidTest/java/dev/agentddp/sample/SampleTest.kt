@@ -1,5 +1,6 @@
 package dev.agentddp.sample
 
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -36,6 +37,14 @@ class SampleTest {
     fun crashesWhenAsked() {
         assumeTrue(asked.getString("crash") == "1")
         android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
+    /** The main screen open for `-e open <seconds>`: what the history keeps while a test runs. */
+    @Test
+    fun opensTheScreenWhenAsked() {
+        val seconds = asked.getString("open")?.toLongOrNull()
+        assumeTrue(seconds != null)
+        ActivityScenario.launch(MainActivity::class.java).use { Thread.sleep(seconds!! * 1000) }
     }
 
     /** A test that takes its time, for runs that must outlive something: `-e wait <seconds>`. */

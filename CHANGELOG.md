@@ -2,6 +2,12 @@
 
 Changes that users or agents will notice. Before 1.0, a minor version may change the protocol or the output; those changes are marked.
 
+## Unreleased
+
+### Fixed
+
+- Android: under an instrumented test the history no longer captures screens. Capturing read Compose semantics on the main thread while the test read them from its own thread, and the app crashed with `Detected multithreaded access to SnapshotStateObserver`. Events are still kept; `ddp test --env agentddp.history=on` keeps the screens too, and `ddp history` says when they were not kept.
+
 ## 0.6.2 (2026-11-27)
 
 ### Added

@@ -372,6 +372,10 @@ fn event_text(event: &Value, frame: Option<&Frame>) -> String {
         "launch" => "app started".into(),
         "background" => "app went to the background".into(),
         "foreground" => "app came back to the foreground".into(),
+        "history_off" => {
+            "screens not kept: the app runs under an instrumented test (ddp test --env agentddp.history=on keeps them)"
+                .into()
+        }
         "app" => format!("event {}", crate::live::event_line(event)),
         other => other.into(),
     }

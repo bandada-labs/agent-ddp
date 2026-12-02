@@ -37,6 +37,7 @@ internal object History {
     // Main thread only.
     private val watchedWindows = WeakHashMap<Window, Unit>()
     private var captureScheduled = false
+    private var historyOffSaid = false
     /** While above 0 History captures nothing: `perf.metrics` measures the app without the library's cost. */
     var quiet = 0
     // The quiet gap must be longer than BUSY_INTERVAL_MS: while throttled, a busy element is only seen that often.
@@ -70,6 +71,11 @@ internal object History {
         if (window in watchedWindows) return
         watchedWindows[window] = Unit
         window.callback = TouchWatcher(window.callback, ViewConfiguration.get(activity).scaledTouchSlop.toFloat())
+        if (InstrumentedRun.historyOff) {
+            if (!historyOffSaid) event("history_off")
+            historyOffSaid = true
+            return
+        }
         // ponytail: only the activity window wakes the recorder; a dialog or popup that animates on its own
         // (the activity under it still) is caught at its next activity draw. Add their roots' listeners if that bites.
         window.decorView.viewTreeObserver.addOnDrawListener(ViewTreeObserver.OnDrawListener(::onDraw))
