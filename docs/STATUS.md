@@ -1,12 +1,14 @@
 # Status
 
-Last update: 2026-11-27. Read this after a break, then [DECISIONS.md](DECISIONS.md).
+Last update: 2026-12-02. Read this after a break, then [DECISIONS.md](DECISIONS.md).
 
 ## In one paragraph
 
 A small library inside a Debug build of an iOS or Android app serves what the app draws, frame by frame (ADR 0001). The `ddp` CLI, one Rust binary on npm (ADR 0002, 0003), reads it live or from recordings and prints short text for coding agents (ADR 0006). The protocol between them is versioned (ADR 0004). A flight recorder keeps the last 15 minutes on both platforms (ADR 0005).
 
 ## Released
+
+0.6.3 on 2026-12-02: Android history off under instrumented tests. Capturing read Compose semantics on the main thread while the test read them from its own thread, and the app crashed (`SnapshotStateObserver`). Opt back in with `ddp test --env agentddp.history=on`. Checked: unit tests, `test_ddp.py`, clippy for Linux and both Mac targets, a Windows check, and a live run on an Android emulator with the sample: under a test 0 frames kept, opted in 100, plain launch 71.
 
 0.6.2 on 2026-11-27 (not published yet; CLI only): `ddp activate` on iOS simulators, the simulator's accessibility press as VoiceOver does it (request type 7, action 5), with and without the library. Checked: unit tests, `test_ddp.py`, clippy for Linux and both Mac targets, a Windows check, and a live run on the Mac (iOS 27.0 simulator, Xcode 27.2): 12 of 12 checks of `probes/ios-activate`.
 
