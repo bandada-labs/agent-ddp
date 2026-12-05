@@ -650,7 +650,12 @@ class FakeApp:
                         {"name": "dev.example.Row (Cart.kt:80)", "runs": 2},
                         {"name": "androidx.compose.runtime.SideEffect (Effects.kt:48)", "runs": 515}]}
                 elif method == "screen.source":
-                    if params["id"] == "spinner":
+                    if params["id"] == "gone":
+                        result = {"status": "error", "error": "No element 'gone'"}  # iOS's answer
+                    elif params["id"] == "vanished":
+                        send({"id": message["id"], "error": {"code": -32000, "message": "No element 'vanished'"}})  # Android's
+                        continue
+                    elif params["id"] == "spinner":
                         result = {"status": "none", "why": "the app was built without Compose source information"}
                     elif params["id"] == "toast":
                         result = {"status": "ok", "element": "Text", "views": [{"type": "Fake.Row<Text>", "role": "writes"}],
@@ -762,6 +767,12 @@ with tempfile.TemporaryDirectory() as directory:
     app.tapped_at = None
     recorded = ddp_in(directory, "read", "--for", "1s", "--then", then_tap)
     assert "toast" in recorded.stdout and recorded.returncode == 0, recorded.stdout + recorded.stderr
+    # An action slower than the take (a tap while the keyboard opens) still lands in it: the take waits for it.
+    app.tapped_at = None
+    slow_tap = f'{sys.executable} -c "import subprocess, sys, time; time.sleep(1); subprocess.run(sys.argv[1:])" {then_tap}'
+    slow = ddp_in(directory, "record", "--for", "300ms", "--then", slow_tap)
+    frames = int(re.search(r"recorded (\d+) frames live", slow.stdout).group(1))
+    assert slow.returncode == 0 and frames > 40 and app.tapped_at is not None, slow.stdout + slow.stderr
     # A live `record` keeps the platform's answers, so a check on the file later judges instead of saying not judged.
     assert ddp_in(directory, "record", "--for", "300ms", "--name", "kept").returncode == 0
     from_file = ddp_in(directory, "check", "overlap", "--file", ".ddp/last.jsonl").stdout
@@ -1469,6 +1480,10 @@ with tempfile.TemporaryDirectory() as directory:
     assert "Surface  Button.kt:120  (androidx.compose.material3)" in ddp_in(android_dir, "source", "button", "--full").stdout
     assert ddp_in(directory, "source", "spinner").stdout == \
         "spinner: no source information: the app was built without Compose source information\n"
+    # An element gone from the screen is refused the same way on both platforms, with the next step.
+    for name in ("gone", "vanished"):
+        gone = ddp_in(directory, "source", name)
+        assert gone.returncode == 1 and f"no element '{name}' on screen" in gone.stderr and "ddp tree -i" in gone.stderr, gone.stderr
     # iOS: the app's views come with their body lines from the app's Debug image; without the image nothing is made up.
     ios_source = ddp_in(directory, "source", "toast").stdout
     assert ios_source.startswith("toast: a Text\n") and "no view of the app's own around it" in ios_source, ios_source

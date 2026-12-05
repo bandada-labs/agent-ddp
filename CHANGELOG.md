@@ -2,6 +2,13 @@
 
 Changes that users or agents will notice. Before 1.0, a minor version may change the protocol or the output; those changes are marked.
 
+## Unreleased
+
+### Fixed
+
+- A live `record`, `read` or `watch` with a `--then` action slower than the take ended at its first frame (`recorded 1 frames live`, seen with a tap while the keyboard opened). The action now runs alongside the take, and the take stays open until the action ends.
+- `ddp source <element>` for an element no longer on screen now says `no element '<element>' on screen` with `next: ddp tree -i` on both platforms, like the other commands. Before, it said the app's bare `No element` on Android, and printed no reason on iOS.
+
 ## 0.6.3 (2026-12-02)
 
 ### Fixed

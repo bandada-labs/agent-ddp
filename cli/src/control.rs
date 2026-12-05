@@ -82,7 +82,7 @@ impl Control {
                 continue;
             }
             if let Some(error) = message.get("error") {
-                fail!(py::str(&error["message"]), "app_error");
+                return Err(app_failure(&py::str(&error["message"])));
             }
             return Ok(message["result"].clone());
         }
@@ -100,13 +100,15 @@ impl Control {
             },
             None => None,
         };
+        // Only the wait for a message's first byte has the deadline: a read cut inside a message would leave the
+        // stream unreadable for a caller that asks again after it.
         let _ = self.stream.set_read_timeout(wait);
-        let message = self.read_message();
+        let ready = self.reader.fill_buf().map(|bytes| !bytes.is_empty());
         let _ = self.stream.set_read_timeout(Some(TIMEOUT));
-        match message {
-            // The stream is over either way, so a frame cut by the deadline does not matter.
-            Err(error) if error.code == "timeout" => Ok(None),
-            other => other,
+        match ready {
+            Ok(true) => self.read_message(),
+            // The deadline passed, or the app closed the connection.
+            _ => Ok(None),
         }
     }
 
@@ -199,9 +201,29 @@ impl Control {
     }
 }
 
+/// The app's refusal as the CLI says it. Both libraries say `No element 'x'` for a name gone from the screen, the same
+/// case the CLI names `unknown_element` when it reads a tree itself.
+pub fn app_failure(message: &str) -> crate::state::Failure {
+    let missing = message.strip_prefix("No element '").or_else(|| message.strip_prefix("no element '"));
+    match missing.and_then(|rest| rest.strip_suffix('\'')) {
+        Some(name) => failure(format!("no element '{name}' on screen"), "unknown_element", Some("ddp tree -i")),
+        None => failure(message, "app_error", None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Control;
+    use super::{app_failure, Control};
+
+    #[test]
+    fn a_missing_element_names_the_next_step() {
+        let missing = app_failure("No element 'animatedButton'");
+        assert_eq!(missing.message, "no element 'animatedButton' on screen");
+        assert_eq!(missing.code, "unknown_element");
+        assert_eq!(missing.next.as_deref(), Some("ddp tree -i"));
+        let other = app_failure("busy");
+        assert_eq!((other.message.as_str(), other.code.as_str(), other.next), ("busy", "app_error", None));
+    }
 
     #[test]
     fn a_client_frame_is_masked_and_sized() {

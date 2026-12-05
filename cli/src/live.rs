@@ -13,6 +13,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const STILL_SCREEN_SLACK_MS: u64 = 500;
+/// How often a take looks whether its `--then` action ended.
+const ACTION_POLL: Duration = Duration::from_millis(100);
 /// `state watch` reads the value this often: app values have no change signal of their own.
 const STATE_POLL_MS: u64 = 50;
 /// `state watch` prints this many changes, then only how many more came.
@@ -145,17 +147,6 @@ fn then_command(command: &str) -> Option<Command> {
         Err(error) => {
             warn!("ddp: --then: {}", error.message);
             None
-        }
-    }
-}
-
-pub fn run_then(command: &str) -> bool {
-    let Some(mut program) = then_command(command) else { return false };
-    match program.status() {
-        Ok(status) => status.success(),
-        Err(error) => {
-            warn!("ddp: --then: {error}");
-            false
         }
     }
 }
@@ -552,6 +543,8 @@ pub fn disconnect(args: &mut Args) -> Result<i32> {
 
 /// Live frames for `duration_ms` (None: until `each` says stop), running `then` once the stream starts.
 /// `each` gets every message (header, frames) and returns false to stop.
+/// The take stays open while `then` runs: an action slower than the window (a tap while the keyboard opens) still
+/// lands in it, instead of ending the take at its first frame.
 pub fn stream_frames(
     session: &Value,
     duration_ms: Option<f64>,
@@ -560,42 +553,60 @@ pub fn stream_frames(
 ) -> Result<()> {
     let mut control = open(session)?;
     control.call("screen.watch", json!({"frames": 0}))?;
+    let still_screen_slack = Duration::from_millis(STILL_SCREEN_SLACK_MS);
     // Android sends a frame only when something draws, so a still screen also ends at the wall clock.
-    let deadline = duration_ms.map(|ms| Instant::now() + Duration::from_millis(ms as u64 + STILL_SCREEN_SLACK_MS));
+    let mut deadline = duration_ms.map(|ms| Instant::now() + Duration::from_millis(ms as u64) + still_screen_slack);
     let mut started_then = false;
-    let result = (|| {
-        while let Some(event) = control.next_event(deadline)? {
-            if event["method"] != "screen.stream" {
-                continue;
-            }
-            let message = &event["params"];
-            if message["type"] == "header" {
-                model::check_protocol(message)?;
-            }
-            if message["type"] == "end" {
-                return Ok(());
-            }
-            if !each(message)? {
-                return Ok(());
-            }
-            if message["type"] != "frame" {
-                continue;
-            }
-            if let Some(then) = then {
-                if !started_then {
-                    started_then = true;
-                    if !run_then(then) {
-                        warn!("ddp: warning: --then command failed");
-                    }
+    let mut action: Option<Child> = None;
+    let result = (|| loop {
+        let wake = if action.is_some() { Some(Instant::now() + ACTION_POLL) } else { deadline };
+        let event = control.next_event(wake)?;
+        if let Some(child) = action.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    warn!("ddp: warning: --then command failed");
                 }
-            }
-            if duration_ms.is_some_and(|d| f(&message["t"]) >= d) {
-                return Ok(());
+                action = None;
+                deadline = deadline.map(|end| end.max(Instant::now() + still_screen_slack));
             }
         }
-        Ok(())
+        let Some(event) = event else {
+            if action.is_some() || deadline.is_some_and(|end| Instant::now() < end) {
+                continue;
+            }
+            return Ok(());
+        };
+        if event["method"] != "screen.stream" {
+            continue;
+        }
+        let message = &event["params"];
+        if message["type"] == "header" {
+            model::check_protocol(message)?;
+        }
+        if message["type"] == "end" || !each(message)? {
+            return Ok(());
+        }
+        if message["type"] != "frame" {
+            continue;
+        }
+        if let Some(then) = then.filter(|_| !started_then) {
+            started_then = true;
+            action = spawn_then(then);
+            if action.is_none() {
+                warn!("ddp: warning: --then command failed");
+            }
+        }
+        if action.is_none() && duration_ms.is_some_and(|d| f(&message["t"]) >= d) {
+            return Ok(());
+        }
     })();
     control.close();
+    // Stopped early (an `--until` met, an error): the action still ends before ddp does, as it did when it ran inline.
+    if let Some(mut child) = action {
+        if !child.wait().is_ok_and(|status| status.success()) {
+            warn!("ddp: warning: --then command failed");
+        }
+    }
     result
 }
 
@@ -1244,6 +1255,10 @@ pub fn source(args: &mut Args) -> Result<i32> {
     let session = require_session()?;
     let id = args.id.clone().unwrap_or_default();
     let mut answer = open(&session)?.call("screen.source", json!({"id": id}))?;
+    // iOS answers a gone element in the result, Android as an error; both end as the same refusal.
+    if answer["status"] == "error" {
+        return Err(crate::control::app_failure(&py::str(&answer["error"])));
+    }
     if session["platform"] == "ios" && answer["status"] == "ok" {
         swiftui_bodies(&session, &mut answer);
     }
