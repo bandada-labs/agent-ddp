@@ -64,7 +64,50 @@ fn machine_devices() -> Vec<Value> {
     files.filter_map(|entry| read_json(&entry.path())).collect()
 }
 
+/// Every refused `up` leaves a dated line here, in the home folder: a caller in a folder deleted after the run (a
+/// gate's worktree) or one that dropped ddp's answer can still read why.
+fn refusals_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".ddp").join("up-refused.log"))
+}
+
+/// Ports the people on this machine keep for themselves, one per line in `~/.ddp/kept-ports` (`#` starts a comment):
+/// `up --port` refuses them. ddp's own range (5560 and up) never needs the file.
+fn kept_ports() -> Vec<u16> {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(PathBuf::from(home).join(".ddp").join("kept-ports"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split('#').next()?.trim().parse().ok())
+        .collect()
+}
+
 pub fn up(args: &mut Args) -> Result<i32> {
+    let asked = format!(
+        "platform={} port={} base={}",
+        args.platform.as_deref().unwrap_or("-"),
+        args.port.map_or("-".to_string(), |port| port.to_string()),
+        args.name.as_deref().unwrap_or("-")
+    );
+    up_or_refuse(args).inspect_err(|refused| {
+        let line = format!(
+            "{} owner={} {asked} code={} {}\n",
+            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+            crate::lease::owner(),
+            refused.code,
+            refused.message
+        );
+        if let Some(file) = refusals_file() {
+            let _ = file.parent().map(std::fs::create_dir_all);
+            let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
+            let _ = opened.and_then(|mut log| std::io::Write::write_all(&mut log, line.as_bytes()));
+        }
+    })
+}
+
+fn up_or_refuse(args: &mut Args) -> Result<i32> {
     let Some(platform) = args.platform.clone() else {
         fail!("which platform?", "missing_platform", "ddp up --platform ios");
     };
@@ -272,7 +315,12 @@ fn up_ios(base_name: Option<&str>) -> Result<Value> {
     let base_name = base_name.unwrap_or(IOS_BASE);
     let base = match find_simulator(base_name)? {
         Some(found) => found,
-        None => make_ios_base(base_name)?,
+        None if base_name == IOS_BASE => make_ios_base(base_name)?,
+        None => fail!(
+            format!("no simulator named {base_name}"),
+            "unknown_base",
+            "xcrun simctl list devices lists them; without --base ddp makes and uses its own"
+        ),
     };
     if base.1 != "Shutdown" {
         fail!(
@@ -479,6 +527,14 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     let display = if gpu == Some(Gpu::Host) { host_display()? } else { None };
     crate::memory::guard(base_name, min_free)?;
     if !avd_exists(base_name)? {
+        // Only ddp's own base is made on first use: a mistyped --base must not cost a new AVD and a boot.
+        if base_name != ANDROID_BASE {
+            fail!(
+                format!("no AVD named {base_name}"),
+                "unknown_base",
+                "emulator -list-avds lists them; without --base ddp makes and uses its own"
+            );
+        }
         make_android_base(base_name)?;
     }
     let on_the_card = gpu.filter(|gpu| gpu.on_the_card());
@@ -646,6 +702,13 @@ fn asked_port(port: u16) -> Result<u16> {
             format!("--port {port} is no emulator console port"),
             "bad_value",
             "an even port from 5554 to 5682: --port 5554"
+        );
+    }
+    if kept_ports().contains(&port) {
+        fail!(
+            format!("port {port} is kept for people on this machine (~/.ddp/kept-ports)"),
+            "port_kept",
+            "ddp up without --port takes a free one from 5560"
         );
     }
     if !port_is_free(&capture(&adb_path()?, &["devices"]).stdout, port) {

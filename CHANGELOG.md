@@ -2,6 +2,18 @@
 
 Changes that users or agents will notice. Before 1.0, a minor version may change the protocol or the output; those changes are marked.
 
+## 0.6.5 (unreleased)
+
+### Changed
+
+- `ddp up --base <name>` refuses a base that does not exist (`unknown_base`) instead of making a new AVD under that name and booting it. Only ddp's own base is made on first use.
+- `ddp up --port` refuses a port listed in `~/.ddp/kept-ports` (`port_kept`).
+- Every refused `ddp up` adds a dated line to `~/.ddp/up-refused.log` with its code and reason.
+
+### Fixed
+
+- `ddp wait` ends by its `--timeout`, counted from the command's start. On an app that sent no frames (a blocked main thread), it ran past the timeout by the connect time plus half a second, so a caller with the same timeout stopped ddp before its answer.
+
 ## 0.6.4 (2026-12-05)
 
 ### Fixed

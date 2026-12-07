@@ -1233,6 +1233,35 @@ with tempfile.TemporaryDirectory() as directory:
         # A refusal is never success-shaped: an error, no device, and a non-zero exit (mb-c8asp).
         assert taken_up.returncode == 1 and "device" not in refused, taken_up.stdout
         assert refused["code"] == "port_taken" and "5681" in refused["error"], refused
+    # mb-c8asp, mb-9jo1z: a kept port and an unknown --base are refused before anything boots or an AVD is made,
+    # and every refusal leaves a dated line in ~/.ddp/up-refused.log. Fakes only: an emulator or avdmanager that
+    # would boot or make something leaves a mark instead.
+    refuse_home = Path(directory, "refuse-home")
+    (refuse_home / ".ddp").mkdir(parents=True)
+    (refuse_home / ".ddp" / "kept-ports").write_text("# the owner's own\n5556\n")
+    refuse_sdk = Path(directory, "refuse-sdk")
+    marks = Path(directory, "refuse-marks")
+    for tool, listed in (("emulator/emulator", "Pixel_Real"), ("cmdline-tools/latest/bin/avdmanager", "")):
+        script = refuse_sdk / tool
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(f'#!/bin/sh\nif [ "$1" = "-list-avds" ]; then echo {listed}; exit 0; fi\necho "$0 $*" >> {marks}\n')
+        script.chmod(0o755)
+    refuse_adb = Path(directory, "refuse-bin", "adb")
+    refuse_adb.parent.mkdir()
+    refuse_adb.write_text("#!/bin/sh\necho 'List of devices attached'\n")
+    refuse_adb.chmod(0o755)
+    refusing = {"HOME": str(refuse_home), "ANDROID_HOME": str(refuse_sdk), "ANDROID_SDK_ROOT": str(refuse_sdk),
+                "PATH": f"{refuse_adb.parent}:{os.environ['PATH']}", "DDP_OWNER": "nightly"}
+    kept = ddp_in(directory, "up", "--platform", "android", "--port", "5556", "--json", env=refusing)
+    assert kept.returncode == 1 and json.loads(kept.stdout)["code"] == "port_kept", kept.stdout + kept.stderr
+    unknown = ddp_in(directory, "up", "--platform", "android", "--base", "nosuchavd", "--json", env=refusing)
+    assert unknown.returncode == 1 and json.loads(unknown.stdout)["code"] == "unknown_base", unknown.stdout + unknown.stderr
+    assert "no AVD named nosuchavd" in unknown.stdout and not marks.exists(), marks.read_text() if marks.exists() else ""
+    refusals = (refuse_home / ".ddp" / "up-refused.log").read_text().splitlines()
+    assert len(refusals) == 2 and all(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ owner=nightly platform=android ", line)
+                                      for line in refusals), refusals
+    assert "port=5556 base=- code=port_kept port 5556 is kept" in refusals[0], refusals
+    assert "port=- base=nosuchavd code=unknown_base no AVD named nosuchavd" in refusals[1], refusals
     ios_port = ddp_in(directory, "up", "--platform", "ios", "--port", "5554")
     assert ios_port.returncode == 1 and "--port is for the Android emulator" in ios_port.stderr, ios_port.stderr
     # --gpu is the Android emulator's: a simulator has no such choice.
