@@ -1228,7 +1228,10 @@ with tempfile.TemporaryDirectory() as directory:
     import socket
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 5681))
-        refused = json.loads(ddp_in(directory, "up", "--platform", "android", "--port", "5680", "--json").stdout)
+        taken_up = ddp_in(directory, "up", "--platform", "android", "--port", "5680", "--json")
+        refused = json.loads(taken_up.stdout)
+        # A refusal is never success-shaped: an error, no device, and a non-zero exit (mb-c8asp).
+        assert taken_up.returncode == 1 and "device" not in refused, taken_up.stdout
         assert refused["code"] == "port_taken" and "5681" in refused["error"], refused
     ios_port = ddp_in(directory, "up", "--platform", "ios", "--port", "5554")
     assert ios_port.returncode == 1 and "--port is for the Android emulator" in ios_port.stderr, ios_port.stderr
@@ -1404,6 +1407,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert bar.returncode == 1 and "--min-free takes gigabytes" in bar.stderr, bar.stderr
     if sys.platform == "linux":
         low = ddp_in(directory, "up", "--platform", "android", "--min-free", "100000", "--json")
+        assert low.returncode == 1 and "device" not in json.loads(low.stdout), low.stdout
         assert json.loads(low.stdout)["code"] == "low_memory" and "100000.0 GB needed (--min-free)" in low.stdout, low.stdout
     # pm exits 0 for a permission the app does not declare: what the package says afterwards decides.
     granted = ddp_in(directory, "permission", "grant", "camera", "--session", "front", env=host)
