@@ -4,7 +4,7 @@ use crate::checks::{check_parity, RECORDING_CHECKS};
 use crate::control::Control;
 use crate::live::{
     follow_logs, live_session, open, platform_of, record_live_inspected, require_session, snapshot_live, spawn_then,
-    stream_frames, AndroidDevice, IosDevice, OfflineDevice,
+    stream_frames_until, AndroidDevice, IosDevice, OfflineDevice,
 };
 use crate::model::{
     self, element_alpha, element_key, load, normalize_label, rect, save_recording, warn_if_empty, Frame,
@@ -255,12 +255,12 @@ pub fn wait(args: &mut Args) -> Result<i32> {
         fail!("wait --gone needs `id <id>` or `text <label>`", "missing_option", "ddp wait text Loading --gone");
     }
     let settled_ms = args.settled.as_deref().map(parse_ms).transpose()?;
-    let timeout = parse_ms(&args.timeout)?;
+    let ends = Instant::now() + Duration::from_millis(parse_ms(&args.timeout)? as u64);
     let ignored: HashSet<String> = args.ignore.iter().cloned().collect();
     let value = args.value.clone().unwrap_or_default();
     let (mut tolerance, mut last_change, mut previous) = (state::OWNER_TOLERANCE_PT, 0.0, None::<String>);
     let mut done = false;
-    stream_frames(&session, Some(timeout), None, |message| {
+    stream_frames_until(&session, ends, |message| {
         if message["type"] == "header" {
             tolerance = model::tolerance_for(message);
             return Ok(true);

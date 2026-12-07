@@ -435,6 +435,7 @@ class FakeApp:
         self.locked, self.menu, self.windows, self.modal = False, False, False, False
         self.scrolls, self.save_late, self.late_id, self.status = False, 0, False, False
         self.panned = False
+        self.frozen = False  # the main thread blocked: the header, then no frames
         self.server = socket.socket()
         self.server.bind(("127.0.0.1", 0))
         self.server.listen()
@@ -501,6 +502,8 @@ class FakeApp:
             send({"method": "screen.stream", "params": {"type": "header", "platform": "ios", "unit": "pt", "scale": 3, "frames": 0}})
             self.stream_index = 0
             try:
+                while self.frozen:
+                    clock.sleep(0.05)
                 while True:
                     send({"method": "screen.stream", "params": self.frame(self.stream_index)})
                     self.stream_index += 1
@@ -760,6 +763,14 @@ with tempfile.TemporaryDirectory() as directory:
     waited = ddp_in(directory, "wait", "text", "saved", "--timeout", "2s")
     assert waited.returncode == 1 and "next:" in waited.stderr, waited.stderr  # nothing tapped yet: times out
     assert ddp_in(directory, "wait", "--settled", "100ms", "--timeout", "1s").returncode == 1  # the spinner never stops
+    # --timeout is the whole command: a caller giving ddp the same time gets ddp's answer, frames or not.
+    for frozen in (False, True):
+        app.frozen = frozen
+        started = clock.monotonic()
+        late = ddp_in(directory, "wait", "id", "nope", "--timeout", "1s")
+        took = clock.monotonic() - started
+        assert late.returncode == 1 and "timed out after 1s" in late.stderr and took < 1.3, (frozen, took, late.stderr)
+    app.frozen = False
     settled = ddp_in(directory, "wait", "--settled", "100ms", "--ignore", "spinner", "--timeout", "1s")
     assert settled.returncode == 0 and "settled" in settled.stdout, settled.stdout + settled.stderr
     watched = ddp_in(directory, "watch", "toast", "--until", "alpha>0.9", "--then", then_tap, "--for", "2s")

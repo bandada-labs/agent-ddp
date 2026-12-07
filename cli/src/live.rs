@@ -549,16 +549,36 @@ pub fn stream_frames(
     session: &Value,
     duration_ms: Option<f64>,
     then: Option<&str>,
+    each: impl FnMut(&Value) -> Result<bool>,
+) -> Result<()> {
+    stream(session, duration_ms, None, then, each)
+}
+
+/// Live frames until `each` says stop or the wall clock reaches `ends`, whatever the frames say. For `wait`: its
+/// --timeout counts from the command's start, so a caller with the same timeout gets ddp's answer, not its own kill.
+pub fn stream_frames_until(session: &Value, ends: Instant, each: impl FnMut(&Value) -> Result<bool>) -> Result<()> {
+    stream(session, None, Some(ends), None, each)
+}
+
+fn stream(
+    session: &Value,
+    duration_ms: Option<f64>,
+    hard_end: Option<Instant>,
+    then: Option<&str>,
     mut each: impl FnMut(&Value) -> Result<bool>,
 ) -> Result<()> {
     let mut control = open(session)?;
     control.call("screen.watch", json!({"frames": 0}))?;
     let still_screen_slack = Duration::from_millis(STILL_SCREEN_SLACK_MS);
     // Android sends a frame only when something draws, so a still screen also ends at the wall clock.
-    let mut deadline = duration_ms.map(|ms| Instant::now() + Duration::from_millis(ms as u64) + still_screen_slack);
+    let mut deadline = hard_end
+        .or_else(|| duration_ms.map(|ms| Instant::now() + Duration::from_millis(ms as u64) + still_screen_slack));
     let mut started_then = false;
     let mut action: Option<Child> = None;
     let result = (|| loop {
+        if hard_end.is_some_and(|end| Instant::now() >= end) {
+            return Ok(());
+        }
         let wake = if action.is_some() { Some(Instant::now() + ACTION_POLL) } else { deadline };
         let event = control.next_event(wake)?;
         if let Some(child) = action.as_mut() {

@@ -1452,9 +1452,10 @@ pub fn wait(args: &Args) -> Result<i32> {
     let timeout = crate::state::parse_ms(&args.timeout)?;
     let value = args.value.clone().unwrap_or_default();
     let ignored: HashSet<String> = args.ignore.iter().cloned().collect();
-    let mut screen = Screen::open(&platform, &device)?;
+    // The runner's start counts: --timeout is the caller's whole wait, not the looks after it.
     let started = Instant::now();
-    let (mut previous, mut still_since): (Option<Vec<Value>>, Instant) = (None, started);
+    let mut screen = Screen::open(&platform, &device)?;
+    let (mut previous, mut still_since): (Option<Vec<Value>>, Instant) = (None, Instant::now());
     loop {
         let elements = screen.elements()?;
         let ms = started.elapsed().as_millis();
