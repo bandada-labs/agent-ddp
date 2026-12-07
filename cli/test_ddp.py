@@ -1222,13 +1222,15 @@ with tempfile.TemporaryDirectory() as directory:
     assert re.fullmatch(r"ddp \d+\.\d+\.\d+(-[\w.]+)? \(protocol 2, Android runner \d+\)\n", said) and \
         said.split()[1] == ddp_in(directory, "--version").stdout.split()[1], said
     assert set(json.loads(ddp_in(directory, "version", "--json").stdout)) == {"version", "protocol", "runner"}
+    # Every refused up writes ~/.ddp/up-refused.log: a home of its own keeps the machine's log for real refusals.
+    up_home = {"HOME": str(Path(directory, "up-home"))}
     # --port: an even emulator console port, refused before anything boots when it is odd, out of range or taken.
-    assert json.loads(ddp_in(directory, "up", "--platform", "android", "--port", "5555", "--json").stdout)["code"] == "bad_value"
-    assert json.loads(ddp_in(directory, "up", "--platform", "android", "--port", "5700", "--json").stdout)["code"] == "bad_value"
+    assert json.loads(ddp_in(directory, "up", "--platform", "android", "--port", "5555", "--json", env=up_home).stdout)["code"] == "bad_value"
+    assert json.loads(ddp_in(directory, "up", "--platform", "android", "--port", "5700", "--json", env=up_home).stdout)["code"] == "bad_value"
     import socket
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 5681))
-        taken_up = ddp_in(directory, "up", "--platform", "android", "--port", "5680", "--json")
+        taken_up = ddp_in(directory, "up", "--platform", "android", "--port", "5680", "--json", env=up_home)
         refused = json.loads(taken_up.stdout)
         # A refusal is never success-shaped: an error, no device, and a non-zero exit (mb-c8asp).
         assert taken_up.returncode == 1 and "device" not in refused, taken_up.stdout
@@ -1262,10 +1264,10 @@ with tempfile.TemporaryDirectory() as directory:
                                       for line in refusals), refusals
     assert "port=5556 base=- code=port_kept port 5556 is kept" in refusals[0], refusals
     assert "port=- base=nosuchavd code=unknown_base no AVD named nosuchavd" in refusals[1], refusals
-    ios_port = ddp_in(directory, "up", "--platform", "ios", "--port", "5554")
+    ios_port = ddp_in(directory, "up", "--platform", "ios", "--port", "5554", env=up_home)
     assert ios_port.returncode == 1 and "--port is for the Android emulator" in ios_port.stderr, ios_port.stderr
     # --gpu is the Android emulator's: a simulator has no such choice.
-    ios_gpu = ddp_in(directory, "up", "--platform", "ios", "--gpu", "host")
+    ios_gpu = ddp_in(directory, "up", "--platform", "ios", "--gpu", "host", env=up_home)
     assert ios_gpu.returncode == 1 and "--gpu is for the Android emulator" in ios_gpu.stderr, ios_gpu.stderr
     # A lease: one owner per device. It names the device's boot, so another owner's command for the device is refused
     # only while that boot runs; a new boot on the same serial is another device, free to take.
@@ -1432,10 +1434,10 @@ with tempfile.TemporaryDirectory() as directory:
     no_apk = ddp_in(directory, "test", "--device", "install-fake", "--app", "fake", "--install", str(Path(directory, "none.apk")), env=installs)
     assert no_apk.returncode == 1 and "no APK at" in no_apk.stderr, no_apk.stderr
     # The memory bar is read before anything starts; where the memory cannot be read (off Linux) nothing is refused.
-    bar = ddp_in(directory, "up", "--platform", "android", "--min-free", "lots")
+    bar = ddp_in(directory, "up", "--platform", "android", "--min-free", "lots", env=up_home)
     assert bar.returncode == 1 and "--min-free takes gigabytes" in bar.stderr, bar.stderr
     if sys.platform == "linux":
-        low = ddp_in(directory, "up", "--platform", "android", "--min-free", "100000", "--json")
+        low = ddp_in(directory, "up", "--platform", "android", "--min-free", "100000", "--json", env=up_home)
         assert low.returncode == 1 and "device" not in json.loads(low.stdout), low.stdout
         assert json.loads(low.stdout)["code"] == "low_memory" and "100000.0 GB needed (--min-free)" in low.stdout, low.stdout
     # pm exits 0 for a permission the app does not declare: what the package says afterwards decides.
