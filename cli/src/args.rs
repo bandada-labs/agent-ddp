@@ -61,6 +61,8 @@ pub struct Args {
     pub connect_wait: Option<String>,
     pub ignore: Vec<String>,
     pub grep: Option<String>,
+    /// `logs --level`: the least severe level to show.
+    pub level: Option<String>,
     pub limit: Option<usize>,
     pub at: Option<String>,
     pub interactive: bool,
@@ -350,6 +352,7 @@ pub fn parser() -> Command {
             .arg(flag("source", "--follow: where each line came from (iOS: subsystem and library)"))
             .arg(opt("for", "--follow: stop after this long").id("duration"))
             .arg(opt("grep", "only lines holding this text"))
+            .arg(opt("level", "only lines of this level or a more severe one").value_parser(["debug", "info", "warn", "error"]))
             .arg(opt("limit", "at most this many lines").value_parser(clap::value_parser!(usize)).default_value("50")))))
         .subcommand(device_options(sub("crash", "the app's last crash as the platform recorded it, with its stack (the app may be gone)")))
         .subcommand(device_options(sub("media", "live: the players the platform shows (video layers, now playing), with their state; Android's media session without the library too")))
@@ -588,6 +591,7 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         connect_wait: string(m, "connect-wait"),
         ignore: strings(m, "ignore"),
         grep: string(m, "grep"),
+        level: string(m, "level"),
         limit: number::<usize>(m, "limit"),
         at: string(m, "at"),
         interactive: boolean(m, "interactive"),

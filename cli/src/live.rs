@@ -1152,6 +1152,11 @@ pub fn follow_logs(args: &Args) -> Result<i32> {
         if grep.as_ref().is_some_and(|grep| !text.to_lowercase().contains(grep)) {
             continue;
         }
+        // The library names each line's level; one it did not name is not shown as the level asked for.
+        let least = args.level.as_deref();
+        if least.is_some_and(|least| crate::device::passes_level(entry["level"].as_str(), least) != Some(true)) {
+            continue;
+        }
         let time = state::local_time("%H:%M:%S", f(&entry["t"]) / 1000.0);
         let source = if args.source {
             let parts: Vec<String> =

@@ -682,6 +682,10 @@ class FakeApp:
                 elif method == "perf.metrics":
                     result = {"ms": params["ms"], "refreshMs": 16.67, "refreshes": 59, "missed": 3, "worstGapMs": 66.7, "fps": 57.1,
                               "drawn": 20, "drawMeanMs": 6.1, "drawP95Ms": 12.4, "drawnOverRefresh": 1}
+                elif method == "log.watch":
+                    for index, level in enumerate(("debug", "info", "warn", "error")):
+                        send({"method": "log.entry", "params": {"t": 1729700000000 + index, "level": level, "tag": "Fake",
+                                                                "text": f"a {level} line"}})
                 elif method in ("events.list", "events.watch"):
                     events = [{"t": 1729700000000, "name": "rule", "fields": {"event": "save:expenses", "spent": 120}},
                               {"t": 1729700000500, "name": "sync", "fields": {"ok": True}}]
@@ -928,6 +932,32 @@ with tempfile.TemporaryDirectory() as directory:
     assert kept.returncode == 1 and "starting the runner failed: no runner here" in kept.stderr, kept.stderr
     miui_doctor = ddp_in(directory, "doctor", "miui-fake", "--app", "dev.example", "--platform", "android", env=miui)
     assert "FAIL hook miui.adbInput (private): MIUI's USB debugging (Security settings) off\n     fix: on the phone: Developer options" in miui_doctor.stdout, miui_doctor.stdout + miui_doctor.stderr
+    # logs --since-launch --level reads the level logcat printed; a line without one is left out and counted.
+    logs_adb = Path(directory, "logs", "adb")
+    logs_adb.parent.mkdir()
+    logs_adb.write_text("#!/bin/sh\n"
+                        "if [ \"$4\" = pidof ]; then echo 4242; exit 0; fi\n"
+                        "if [ \"$3\" = logcat ]; then cat <<'LINES'\n"
+                        "--------- beginning of main\n"
+                        "1729700000.100  4242  4242 D Sample: started\n"
+                        "1729700000.200  4242  4250 I Sample: loaded 3 items\n"
+                        "1729700000.300  4242  4250 W Sample: slow frame\n"
+                        "1729700000.400  4242  4242 E AndroidRuntime: boom\n"
+                        "1729700000.500 a line with no level\n"
+                        "LINES\nfi\n")
+    logs_adb.chmod(0o755)
+    logs_host = {"PATH": f"{logs_adb.parent}:{os.environ['PATH']}"}
+    since = ("logs", "--since-launch", "--device", "logs-fake", "--app", "dev.example")
+    every_line = ddp_in(directory, *since, env=logs_host)
+    assert every_line.returncode == 0 and len(every_line.stdout.splitlines()) == 5 and "left out" not in every_line.stdout, \
+        every_line.stdout + every_line.stderr
+    from_warn = ddp_in(directory, *since, "--level", "warn", env=logs_host)
+    assert re.fullmatch(r"\d\d:\d\d:\d\d\.300 4242  4250 W Sample: slow frame\n"
+                        r"\d\d:\d\d:\d\d\.400 4242  4242 E AndroidRuntime: boom\n"
+                        r"\.\.\. 1 line left out: no level ddp could read \(run without --level to see it\)\n", from_warn.stdout), \
+        from_warn.stdout + from_warn.stderr
+    from_debug = ddp_in(directory, *since, "--level", "debug", "--grep", "sample", env=logs_host)
+    assert len(from_debug.stdout.splitlines()) == 4 and "started" in from_debug.stdout, from_debug.stdout + from_debug.stderr
     double = ddp_in(directory, "double-tap", "10,10", "--device", "runner-fake", env=host)
     assert double.returncode == 0 and re.fullmatch(r"double-tap 10,10 on runner-fake in \d+ms; nothing changed within 1000ms; no checks \(no SDK\)\n", double.stdout), double.stdout + double.stderr
     ddp_in(directory, "swipe", "Save", "0,0", "--for", "200ms", "--device", "runner-fake", env=host)
@@ -1557,6 +1587,16 @@ with tempfile.TemporaryDirectory() as directory:
     events = ddp_in(directory, "events").stdout
     assert "rule event=save:expenses spent=120" in events and "sync ok=true" in events, events
     assert "sync" not in ddp_in(directory, "events", "--grep", "expenses").stdout
+    # Log lines as they come, and --level: that level or a more severe one.
+    all_logs = ddp_in(directory, "logs", "--follow", "--for", "300ms")
+    assert all_logs.returncode == 0 and [line.split(" ", 1)[1] for line in all_logs.stdout.splitlines()] == [
+        "debug Fake a debug line", "info Fake a info line", "warn Fake a warn line", "error Fake a error line"], \
+        all_logs.stdout + all_logs.stderr
+    warn_logs = ddp_in(directory, "logs", "--follow", "--for", "300ms", "--level", "warn")
+    assert [line.split(" ", 1)[1] for line in warn_logs.stdout.splitlines()] == ["warn Fake a warn line", "error Fake a error line"], \
+        warn_logs.stdout + warn_logs.stderr
+    bad_level = ddp_in(directory, "logs", "--follow", "--level", "loud")
+    assert bad_level.returncode == 2 and "possible values: debug, info, warn, error" in bad_level.stderr, bad_level.stderr
     followed = ddp_in(directory, "events", "--follow", "--for", "300ms")
     assert followed.returncode == 0 and "rule event=save:expenses" in followed.stdout, followed.stdout + followed.stderr
     assert ddp_in(directory, "run").stdout == "load\n" and ddp_in(directory, "run", "load").stdout == '"loaded 200"\n'

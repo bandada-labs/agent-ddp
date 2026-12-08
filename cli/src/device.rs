@@ -336,6 +336,87 @@ pub fn wait(args: &mut Args) -> Result<i32> {
     )
 }
 
+/// Log levels as `log.entry` names them (docs/protocol.md), the least severe first.
+const LOG_LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
+
+/// Whether a line of `level` passes `--level least`: that level or a more severe one. None when the level could not
+/// be read, so the caller says so instead of guessing.
+pub fn passes_level(level: Option<&str>, least: &str) -> Option<bool> {
+    let rank = |name: &str| LOG_LEVELS.iter().position(|known| *known == name);
+    Some(rank(level?)? >= rank(least)?)
+}
+
+/// The level of a logcat line after its time (`8684  8700 I Tag: message`), named as the Android library names it.
+fn logcat_level(rest: &str) -> Option<&'static str> {
+    let mut fields = rest.split_whitespace();
+    let is_number = |field: Option<&str>| field.is_some_and(|field| field.bytes().all(|byte| byte.is_ascii_digit()));
+    if !is_number(fields.next()) || !is_number(fields.next()) {
+        return None;
+    }
+    match fields.next()? {
+        "V" | "D" => Some("debug"),
+        "I" => Some("info"),
+        "W" => Some("warn"),
+        "E" | "F" | "A" => Some("error"),
+        _ => None,
+    }
+}
+
+/// The level of a `log show --style compact` line after its time (`Df Sample[61:9f1] message`), named as the iOS
+/// library names it: a notice (`Df`) is info, a fault is an error.
+fn oslog_level(rest: &str) -> Option<&'static str> {
+    match rest.split_whitespace().next()? {
+        "Db" => Some("debug"),
+        "I" | "Df" => Some("info"),
+        "E" | "F" => Some("error"),
+        _ => None,
+    }
+}
+
+/// `logs --level` over the lines a device's own log tool printed. A line whose level ddp cannot read is left out and
+/// counted, never shown as if it had the level asked for.
+struct LevelFilter<'a> {
+    least: Option<&'a str>,
+    level_of: fn(&str) -> Option<&'static str>,
+    unread: usize,
+}
+
+impl<'a> LevelFilter<'a> {
+    fn new(args: &'a Args, platform: &str) -> Self {
+        let level_of = if platform == "ios" { oslog_level } else { logcat_level };
+        Self { least: args.level.as_deref(), level_of, unread: 0 }
+    }
+
+    fn keeps(&mut self, rest: &str) -> bool {
+        let Some(least) = self.least else { return true };
+        let passes = passes_level((self.level_of)(rest), least);
+        self.unread += usize::from(passes.is_none());
+        passes.unwrap_or(false)
+    }
+
+    /// For the line that says nothing was found: ` at warn or above`.
+    fn asked(&self) -> String {
+        self.least.map(|least| format!(" at {least} or above")).unwrap_or_default()
+    }
+
+    fn say_unread(&self) {
+        match self.unread {
+            0 => {}
+            1 => say!("... 1 line left out: no level ddp could read (run without --level to see it)"),
+            unread => say!("... {unread} lines left out: no level ddp could read (run without --level to see them)"),
+        }
+    }
+}
+
+/// `log show` leaves debug lines out unless asked for them.
+fn oslog_depth(args: &Args) -> &'static str {
+    if args.level.as_deref() == Some("debug") {
+        "--debug"
+    } else {
+        "--info"
+    }
+}
+
 /// The app's log lines during the last take (or --file), at their time in the take.
 pub fn logs(args: &mut Args) -> Result<i32> {
     if args.follow {
@@ -354,6 +435,7 @@ pub fn logs(args: &mut Args) -> Result<i32> {
         fail!("no app", "missing_option", "pass --app, or ddp connect first");
     };
     let mut lines: Vec<(f64, String)> = Vec::new();
+    let mut levels = LevelFilter::new(args, &platform);
     if platform == "ios" {
         let executable = ios_executable(&device, &app)?;
         let start_text = state::local_time("%Y-%m-%d %H:%M:%S", started / 1000.0 - 1.0);
@@ -364,7 +446,7 @@ pub fn logs(args: &mut Args) -> Result<i32> {
             &device,
             "log",
             "show",
-            "--info",
+            oslog_depth(args),
             "--style",
             "compact",
             "--start",
@@ -376,8 +458,9 @@ pub fn logs(args: &mut Args) -> Result<i32> {
             let Some(seconds) = line.get(..19).and_then(state::parse_local) else { continue };
             let fraction: f64 = line.get(19..23).filter(|s| !s.is_empty()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
             let stamp = seconds * 1000.0 + fraction * 1000.0;
-            if started - 100.0 <= stamp && stamp <= end {
-                lines.push((stamp - started, line.get(24..).unwrap_or("").trim().to_string()));
+            let rest = line.get(24..).unwrap_or("").trim();
+            if started - 100.0 <= stamp && stamp <= end && levels.keeps(rest) {
+                lines.push((stamp - started, rest.to_string()));
             }
         }
     } else {
@@ -389,8 +472,9 @@ pub fn logs(args: &mut Args) -> Result<i32> {
         for line in output.lines() {
             let mut parts = line.trim_start().splitn(2, char::is_whitespace);
             let Some(stamp) = parts.next().and_then(|p| p.parse::<f64>().ok()).map(|s| s * 1000.0) else { continue };
-            if started - 100.0 <= stamp && stamp <= end {
-                lines.push((stamp - started, parts.next().unwrap_or("").trim().to_string()));
+            let rest = parts.next().unwrap_or("").trim();
+            if started - 100.0 <= stamp && stamp <= end && levels.keeps(rest) {
+                lines.push((stamp - started, rest.to_string()));
             }
         }
     }
@@ -398,7 +482,8 @@ pub fn logs(args: &mut Args) -> Result<i32> {
         lines.retain(|(_, text)| text.to_lowercase().contains(&grep.to_lowercase()));
     }
     if lines.is_empty() {
-        say!("no log lines from {app} during the take");
+        say!("no log lines from {app} during the take{}", levels.asked());
+        levels.say_unread();
         return Ok(0);
     }
     let limit = args.limit.unwrap_or(50);
@@ -406,8 +491,9 @@ pub fn logs(args: &mut Args) -> Result<i32> {
         say!("t={t:.0}ms {text}");
     }
     if lines.len() > limit {
-        say!("... {} more (--grep or --limit)", lines.len() - limit);
+        say!("... {} more (--grep, --level or --limit)", lines.len() - limit);
     }
+    levels.say_unread();
     Ok(0)
 }
 
@@ -426,6 +512,7 @@ fn logs_since_launch(args: &Args) -> Result<i32> {
         )
     };
     let mut lines: Vec<String> = Vec::new();
+    let mut levels = LevelFilter::new(args, &platform);
     if platform == "ios" {
         let pid = ios_app_pid(&device, &app).ok_or_else(not_running)?.to_string();
         // A simulator's processes are the Mac's own: `ps` says how long this one has run.
@@ -440,7 +527,7 @@ fn logs_since_launch(args: &Args) -> Result<i32> {
             &device,
             "log",
             "show",
-            "--info",
+            oslog_depth(args),
             "--style",
             "compact",
             "--start",
@@ -451,7 +538,9 @@ fn logs_since_launch(args: &Args) -> Result<i32> {
         lines = output
             .lines()
             .filter(|line| line.get(..19).and_then(state::parse_local).is_some())
-            .map(|line| format!("{} {}", line.get(11..23).unwrap_or(""), line.get(24..).unwrap_or("").trim()))
+            .map(|line| (line.get(11..23).unwrap_or(""), line.get(24..).unwrap_or("").trim()))
+            .filter(|(_, rest)| levels.keeps(rest))
+            .map(|(time, rest)| format!("{time} {rest}"))
             .collect();
     } else {
         let pid = adb(&device, &["shell", "pidof", &app])?.stdout.trim().to_string();
@@ -461,26 +550,28 @@ fn logs_since_launch(args: &Args) -> Result<i32> {
         for line in adb(&device, &["logcat", "-d", "-v", "epoch", &format!("--pid={pid}")])?.stdout.lines() {
             let mut parts = line.trim_start().splitn(2, char::is_whitespace);
             let Some(stamp) = parts.next().and_then(|part| part.parse::<f64>().ok()) else { continue };
+            let rest = parts.next().unwrap_or("").trim();
+            if !levels.keeps(rest) {
+                continue;
+            }
             let millis = ((stamp.fract() * 1000.0).round() as u32).min(999);
-            lines.push(format!(
-                "{}.{millis:03} {}",
-                state::local_time("%H:%M:%S", stamp),
-                parts.next().unwrap_or("").trim()
-            ));
+            lines.push(format!("{}.{millis:03} {rest}", state::local_time("%H:%M:%S", stamp)));
         }
     }
     if let Some(grep) = &args.grep {
         lines.retain(|text| text.to_lowercase().contains(&grep.to_lowercase()));
     }
     if lines.is_empty() {
-        say!("no log lines from {app} since it started");
+        say!("no log lines from {app} since it started{}", levels.asked());
+        levels.say_unread();
         return Ok(0);
     }
     let limit = args.limit.unwrap_or(50);
     if lines.len() > limit {
-        say!("... {} earlier lines (--grep or --limit)", lines.len() - limit);
+        say!("... {} earlier lines (--grep, --level or --limit)", lines.len() - limit);
     }
     lines[lines.len().saturating_sub(limit)..].iter().for_each(|line| say!("{line}"));
+    levels.say_unread();
     Ok(0)
 }
 
@@ -2489,6 +2580,25 @@ pub fn explore(args: &mut Args) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_level_is_read_from_the_tools_own_column_and_never_guessed() {
+        assert_eq!(logcat_level("8684  8700 W Choreographer: Skipped 42 frames"), Some("warn"));
+        assert_eq!(logcat_level("8684  8700 V Tag: text"), Some("debug"));
+        assert_eq!(logcat_level("8684  8700 F libc: Fatal signal 11"), Some("error"));
+        // A message that only looks like a level, or a line without the pid and tid columns, has none.
+        assert_eq!(logcat_level("E is not a level here"), None);
+        assert_eq!(logcat_level("8684  8700 X Tag: text"), None);
+        assert_eq!(oslog_level("Df Sample[61:9f1] [dev.sample:net] loaded"), Some("info"));
+        assert_eq!(oslog_level("Db Sample[61:9f1] detail"), Some("debug"));
+        assert_eq!(oslog_level("F  Sample[61:9f1] fault"), Some("error"));
+        assert_eq!(oslog_level("A  Sample[61:9f1] an activity"), None);
+        assert_eq!(passes_level(Some("warn"), "warn"), Some(true));
+        assert_eq!(passes_level(Some("info"), "warn"), Some(false));
+        assert_eq!(passes_level(Some("error"), "debug"), Some(true));
+        assert_eq!(passes_level(None, "debug"), None);
+        assert_eq!(passes_level(Some("notice"), "debug"), None);
+    }
 
     #[test]
     fn a_split_by_time_keeps_classes_whole_and_evens_the_devices_out() {

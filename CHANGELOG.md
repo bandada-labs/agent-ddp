@@ -4,6 +4,10 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ## 0.6.5 (unreleased)
 
+### Added
+
+- `ddp logs --level debug|info|warn|error` shows only lines of that level or a more severe one, in all three modes (the last take, `--follow`, `--since-launch`). The level is the one the platform printed: logcat's priority letter, the type column of iOS's `log show`, or the level the library sends. An iOS notice counts as info and a fault as an error; iOS has no warn level, so `--level warn` there shows errors and faults. A line whose level ddp cannot read is left out and counted in a last line.
+
 ### Changed
 
 - `ddp up --base <name>` refuses a base that does not exist (`unknown_base`) instead of making a new AVD under that name and booting it. Only ddp's own base is made on first use.

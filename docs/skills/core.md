@@ -75,6 +75,7 @@ ddp test --install app.apk --install app-test.apk   # the APKs first (not sent a
 ddp up --platform android --gpu vulkan   # on the graphics card, warm from its own snapshot; refuses when memory is short (ddp clean ends idle Gradle daemons)
 ddp lease <device>; ddp release <device>   # one owner per device (DDP_OWNER or this folder); `up` leases its emulator. "leased to ..." means it is someone else's: take another
 ddp logs --since-launch --grep Exception   # the app process's lines since it started (no take needed)
+ddp logs --since-launch --level warn       # only warnings and errors (debug, info, warn, error: that level and above)
 ddp launch <device> --app ID --arg -SomeDefault --arg YES   # iOS launch arguments, as an Xcode scheme; Android: use --env
 ```
 
