@@ -19,16 +19,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.UUID
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * What the app's Debug network decorator calls so `ddp net` can list requests. The app opts in from its
- * Debug composition root: add [AgentDdpInterceptor] to its OkHttp client, or call [log] from its own
- * port decorator. Everything is redacted before it is kept.
+ * Debug composition root: add [AgentDdpInterceptor] to its OkHttp client, [wrap] each `HttpURLConnection` it opens,
+ * or call [log] from its own port decorator. Everything is redacted before it is kept.
  */
 object AgentDdpNetwork {
     /** Literal values (the app's dev secret, a test token) to replace with "[redacted]" wherever they show up. */
@@ -44,8 +46,22 @@ object AgentDdpNetwork {
         method: String, url: String, requestHeaders: Map<String, String>, requestBody: ByteArray?,
         status: Int?, responseHeaders: Map<String, String>, responseBody: ByteArray?, responseBytes: Long,
         error: String?, startedAtMillis: Long, durationMillis: Long,
-    ) = NetworkLog.add(method, url, requestHeaders, requestBody, status, responseHeaders, responseBody,
-        responseBytes, error, startedAtMillis, durationMillis)
+    ) {
+        NetworkLog.add(method, url, requestHeaders, requestBody, status, responseHeaders, responseBody,
+            responseBytes, error, startedAtMillis, durationMillis)
+    }
+
+    /**
+     * For an app on `HttpURLConnection`: `AgentDdpNetwork.wrap(url.openConnection() as HttpURLConnection)` gives the
+     * same connection back, listed in `ddp net` once its answer or its failure is known. The app's own reads and
+     * writes pass through unchanged; ddp never reads a body by itself. These requests are listed, not paused:
+     * `net mock` and `net fail` reach OkHttp through [AgentDdpInterceptor] only.
+     */
+    fun wrap(connection: HttpURLConnection): HttpURLConnection = when (connection) {
+        is ListedConnection, is ListedSecureConnection -> connection
+        is HttpsURLConnection -> ListedSecureConnection(connection)
+        else -> ListedConnection(connection)
+    }
 }
 
 /**
@@ -136,12 +152,14 @@ internal object NetworkLog {
         method: String, url: String, requestHeaders: Map<String, String>, requestBody: ByteArray?,
         status: Int?, responseHeaders: Map<String, String>, responseBody: ByteArray?, responseBytes: Long,
         error: String?, startedAtMillis: Long, durationMillis: Long, extra: JSONObject? = null,
-    ) {
+        // For a caller that kept only the start of a long request body.
+        requestBytes: Long = requestBody?.size?.toLong() ?: 0,
+    ): String {
         val redactor = redactor
         val entry = JSONObject().put("type", "request").put("method", method).put("url", redactor.url(url))
             .put("startedAt", startedAtMillis).put("ms", durationMillis)
             .put("requestHeaders", JSONObject(redactor.headers(requestHeaders)))
-            .put("requestBytes", requestBody?.size ?: 0).put("responseBytes", responseBytes)
+            .put("requestBytes", requestBytes).put("responseBytes", responseBytes)
             .put("responseHeaders", JSONObject(redactor.headers(responseHeaders)))
         redactor.body(requestBody)?.let { entry.put("requestBody", it) }
         redactor.body(responseBody)?.let { entry.put("responseBody", it) }
@@ -156,6 +174,21 @@ internal object NetworkLog {
         }
         val summary = summary(entry)
         current.filterValues { !it(summary) }.keys.forEach(::stopWatching)
+        return entry.getString("id")
+    }
+
+    /**
+     * The response body of an entry listed before the app read it (`HttpURLConnection`: ddp reads no body by itself).
+     * `responseBytes` only when the whole body went by. The entry is replaced, never changed in place: a reader may
+     * hold the old one.
+     */
+    fun amend(id: String, responseBody: ByteArray?, responseBytes: Long?) = synchronized(this) {
+        val index = entries.indexOfFirst { it.optString("id") == id }
+        if (index < 0) return@synchronized
+        val amended = JSONObject(entries[index].toString())
+        redactor.body(responseBody)?.let { amended.put("responseBody", it) }
+        responseBytes?.let { amended.put("responseBytes", it) }
+        entries[index] = amended
     }
 
     fun summaries(): List<JSONObject> = synchronized(this) { entries.map(::summary) }

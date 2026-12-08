@@ -79,7 +79,7 @@ Coordinates are window coordinates in the platform's unit, the same as in frames
 | `prefs.write` | `file`, `key`, `value` (text) | Keeps the type the key holds: a Boolean stays a Boolean, a set takes a JSON array. A new key is a string. `[redacted]` leaves the real value |
 | `prefs.remove`, `prefs.clear` | `file`, and `key` for remove | |
 
-Only requests through `AgentDDP.send` (iOS) or `AgentDdpInterceptor` (Android) are paused. Bodies in `net.*` are UTF-8 text. `app.run` and `net.send` answer when they finish, maybe after other messages, so match answers by `id`.
+Only requests through `AgentDDP.send` (iOS) or `AgentDdpInterceptor` (Android) are paused; an Android `HttpURLConnection` wrapped with `AgentDdpNetwork.wrap` is listed and never paused, its `ms` is the time to the status, and `net.get` gives its `responseBody` only after the app has read it. Bodies in `net.*` are UTF-8 text. `app.run` and `net.send` answer when they finish, maybe after other messages, so match answers by `id`.
 
 The rest comes in the order in [STATUS.md](STATUS.md).
 
