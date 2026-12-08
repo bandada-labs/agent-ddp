@@ -1,6 +1,6 @@
 # Status
 
-Last update: 2026-12-05. Read this after a break, then [DECISIONS.md](DECISIONS.md).
+Last update: 2026-12-08. Read this after a break, then [DECISIONS.md](DECISIONS.md).
 
 ## In one paragraph
 
@@ -34,7 +34,7 @@ A small library inside a Debug build of an iOS or Android app serves what the ap
 
 ## Next
 
-Not released yet, on a local branch: leases (one owner per Android device), a memory bar before an emulator boots and `ddp clean`, `--gpu vulkan`, warm snapshot boots on the graphics card, APKs not sent again when unchanged, the time per phase in `ddp test`, a test run that goes on after its emulator died or its app crashed, the focus check before the tests, `--hwui`. Checked on Linux with an emulator; the Mac and Windows builds of it are not checked yet.
+Not released yet, local commits after 0.6.4 (0.6.5): `ddp wait` ends by its `--timeout`, counted from the command's start; `ddp up` refuses a `--base` that does not exist (`unknown_base`) and a `--port` listed in `~/.ddp/kept-ports` (`port_kept`), and adds a line to `~/.ddp/up-refused.log` for every refusal. Checked on Linux with unit tests and `test_ddp.py`; in use as a beta on one machine.
 
 0. After 0.5.0: the hook matrix on older versions (API 26 to 28, iOS 17 and 18) once the images can be downloaded, and a physical iPhone when there is a test device.
 1. The control endpoint in the library (ADR 0008, which replaced the CDP plan of ADR 0007). Seven phases, in order:
