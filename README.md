@@ -38,6 +38,12 @@ Set up agent-ddp so you can use and check this app's UI: https://github.com/band
      debugImplementation("com.github.bandada-labs:agent-ddp:v0.6.4"). It starts by itself.
 ```
 
+In Claude Code the skill also comes as a plugin. It only tells the agent when to reach for `ddp` and where its guides are, so the CLI still has to be installed:
+
+```
+/plugin install ddp --marketplace bandada-labs/agent-ddp
+```
+
 ## What it does
 
 <table width="100%">

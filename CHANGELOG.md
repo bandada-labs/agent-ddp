@@ -6,6 +6,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Added
 
+- A Claude Code plugin in the repository (`.claude-plugin/`): it carries the `ddp` skill, which points the agent at the guides of the installed CLI. No MCP server in it; the CLI is cheaper in tokens where the agent can run commands.
 - `ddp logs --level debug|info|warn|error` shows only lines of that level or a more severe one, in all three modes (the last take, `--follow`, `--since-launch`). The level is the one the platform printed: logcat's priority letter, the type column of iOS's `log show`, or the level the library sends. An iOS notice counts as info and a fault as an error; iOS has no warn level, so `--level warn` there shows errors and faults. A line whose level ddp cannot read is left out and counted in a last line.
 
 ### Changed

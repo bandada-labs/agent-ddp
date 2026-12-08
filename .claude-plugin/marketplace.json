@@ -1,0 +1,18 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agent-ddp",
+  "description": "Agent-DDP: the ddp CLI for coding agents that work on native iOS and Android apps.",
+  "owner": {
+    "name": "sebospc",
+    "url": "https://github.com/sebospc"
+  },
+  "plugins": [
+    {
+      "name": "ddp",
+      "description": "Drive native iOS and Android apps with the ddp CLI: see what a screen draws and what changed after every touch, check animations, overlaps and accessibility, replay walks with no model.",
+      "source": "./",
+      "category": "development",
+      "homepage": "https://github.com/bandada-labs/agent-ddp#readme"
+    }
+  ]
+}

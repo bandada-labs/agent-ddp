@@ -1,0 +1,12 @@
+{
+  "name": "ddp",
+  "description": "Drive native iOS and Android apps with the ddp CLI: see what a screen draws and what changed after every touch, check animations, overlaps and accessibility, replay walks with no model.",
+  "author": {
+    "name": "sebospc",
+    "url": "https://github.com/sebospc"
+  },
+  "homepage": "https://github.com/bandada-labs/agent-ddp#readme",
+  "repository": "https://github.com/bandada-labs/agent-ddp",
+  "license": "MIT",
+  "keywords": ["ios", "android", "simulator", "emulator", "swiftui", "jetpack-compose", "ui-testing", "accessibility"]
+}
