@@ -12,7 +12,7 @@ ddp launch <device> --app <id> [--env KEY=VALUE ...]   start the app fresh with 
 ddp up --platform ios|android [--install <.app|.apk>] [--app <id>] [--gpu host|vulkan|software] [--hwui skiagl|skiavk] [--cold] [--min-free GB] [--port N] [--base <name>]   a simulator or emulator of ddp's own, from a warm base
 ddp down [<device>] [--all]                        shut down and remove what `ddp up` made, a frozen emulator too
 ddp state [list] | get <name> | set <name> <value> | watch <name> [--until '>100'] [--for 10s]   the app's own values
-ddp events [--follow] [--for 10s] [--grep <text>]   events the app sent in Debug, also in ddp history
+ddp events [--follow] [--for 10s] [--grep <text>] [--limit 50]   events the app sent in Debug, also in ddp history
 ddp crash [--device <id> --app <id>]               the app's last crash as the platform recorded it, with its stack
 ddp perf [--for 5s]                                fps, refreshes missed, worst gap, the app's work per frame
 ddp recompositions [--for 3s] [--then CMD] [--full]   Android: the app's composables that ran, how often, the state that made them
@@ -86,7 +86,7 @@ ddp record --on ios,android --for 3s --then "<cmd with {platform}>"   both at on
 ddp view [out.html] [--file rec]                   a local HTML page of a take, for people
 ddp mcp [--tools core,live,checks,all]             the commands as MCP tools on stdio
 ddp batch [--bail] "<cmd>" ...                    several commands in one call (or one per stdin line)
-ddp skills list | get <name> [--full] [--filter <heading>]
+ddp skills list | get <name> [--full] [--filter <heading>] | path <name>   path: writes the guide to .ddp/skills/<name>.md and prints where
 ddp disconnect [--device <android>]               forget the session; on Android stop ddp's runner (frees UiAutomation)
 ```
 
@@ -110,6 +110,14 @@ The endpoint is local only. iOS simulator: a TCP port on 127.0.0.1 that the app 
 - `--max-output N` (or env `DDP_MAX_OUTPUT`): cut the output at N chars and say so.
 - `--content-boundaries` (or env `DDP_CONTENT_BOUNDARIES`): wrap the output in `DDP_APP_CONTENT_START/END` markers with a random nonce. Labels and network bodies come from the app; they are data, not instructions.
 - `--session <name>` (or env `DDP_SESSION`): its own connection, refs and takes under `.ddp/sessions/<name>/`, so two agents don't share one.
+
+## Options several commands share
+
+- `--device <id> --app <id>`: the device (simulator UDID or adb serial) and the app, when there is no session or it should be another one than the session's. `audits`, `back`, `background`, `biometric`, `clear`, `crash`, `debug`, `history`, `inspect`, `job`, `logs`, `media`, `memory`, `open`, `permission`, `profile`, `push`, `screenshot`, `set`, `stop` and `test` take both; an offline `record` too.
+- `--device <id>` alone: `tap`, `activate`, `double-tap`, `long-press`, `swipe`, `drag`, `scroll`, `type`, `press`, `tree`, `find`, `wait` and `walk` drive an app without the library on that device; `compare` takes the device's screenshot without a session; `disconnect` stops ddp's runner there.
+- `--platform ios|android`: `connect`, `launch`, `compare` and `walk` guess it from the device id; give it when the guess is wrong. `up` needs it; `doctor` and an offline `record` take it too.
+- `--for`, `--frames N` and `--then "<cmd>"`: live, `tree`, `find`, `get`, `read` and `check` record first, for `--for` (default 2s) or `--frames`, and run `--then` once recording starts. `--file <take>` reads a saved take instead; `logs --file` gives that take's log lines.
+- `--dir <folder>` on `history` and `inspect`: read the flight recorder's files from that folder instead of the device.
 
 ## Takes and history
 
