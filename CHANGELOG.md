@@ -11,6 +11,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 - Android library: `AgentDdpNetwork.wrap(connection)` lists an app's `HttpURLConnection` requests in `ddp net list`, `net get` and `net watch`, redacted like the OkHttp ones. The app's reads and writes pass through unchanged. The response body shows once the app has read it. These requests are not paused, so `net mock` and `net fail` do not reach them.
 - `ddp logs --level debug|info|warn|error` shows only lines of that level or a more severe one, in all three modes (the last take, `--follow`, `--since-launch`). The level is the one the platform printed: logcat's priority letter, the type column of iOS's `log show`, or the level the library sends. An iOS notice counts as info and a fault as an error; iOS has no warn level, so `--level warn` there shows errors and faults. A line whose level ddp cannot read is left out and counted in a last line.
 - `ddp up --slim` turns the emulator's built-in apps off after the boot, `--keep <pkg,...>` leaves some on. An idle emulator used about a third of the CPU with them off. Not the default yet.
+- `ddp up --wait-network` (Android) returns only once the emulator has a network address, up to 30 s: from the snapshot it comes 7 to 15 s after the boot, and calls made before it fail. Without the flag the `up` line says `network up` or `network not up yet`.
 
 ### Changed
 

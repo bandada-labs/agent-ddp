@@ -127,6 +127,13 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if args.slim && platform == "ios" {
         fail!("--slim is for the Android emulator for now", "bad_option", "ddp up --platform ios");
     }
+    if args.wait_network && platform == "ios" {
+        fail!(
+            "--wait-network is for the Android emulator: a simulator shares the Mac's network",
+            "bad_option",
+            "ddp up --platform ios"
+        );
+    }
     if args.hwui.is_some() && platform == "ios" {
         fail!("--hwui is for Android: debug.hwui.renderer is its property", "bad_option", "ddp up --platform ios");
     }
@@ -142,6 +149,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             clean: args.clean,
             slim: args.slim,
             keep: args.keep.as_deref(),
+            wait_network: args.wait_network,
         };
         up_android(&asked, args.port.map(asked_port).transpose()?)?
     };
@@ -169,6 +177,9 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     }
     if args.slim {
         device["slim"] = json!(true);
+    }
+    if args.wait_network {
+        device["wait_network"] = json!(true);
     }
     if let Some(port) = args.port {
         device["port"] = json!(port);
@@ -217,7 +228,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
 fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
     if json {
         let mut answer = json!({"platform": device["platform"], "device": device["device"], "seconds": seconds});
-        for key in ["boot", "renderer", "hwui", "port", "off"] {
+        for key in ["boot", "renderer", "hwui", "port", "off", "network"] {
             if !device[key].is_null() {
                 answer[key] = device[key].clone();
             }
@@ -233,8 +244,14 @@ fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
     let hwui = device["hwui"].as_str().map(|hwui| format!("; debug.hwui.renderer={hwui}")).unwrap_or_default();
     let off =
         device["off"].as_array().map(|off| format!("; {} built-in apps off (--slim)", off.len())).unwrap_or_default();
+    let network = match (device["network"].as_f64(), device["network"].as_str()) {
+        (Some(waited), _) => format!("; waited {}s for the network", py::float(waited)),
+        (_, Some("up")) => "; network up".to_string(),
+        (_, Some("not yet")) => "; network not up yet (--wait-network waits for it)".to_string(),
+        _ => String::new(),
+    };
     format!(
-        "up {} {} in {seconds:.1}s{how}{draws}{hwui}{off}",
+        "up {} {} in {seconds:.1}s{how}{draws}{hwui}{off}{network}",
         py::str(&device["platform"]),
         py::str(&device["device"])
     )
@@ -544,11 +561,13 @@ struct Asked<'a> {
     slim: bool,
     /// The packages `slim` leaves on, comma separated.
     keep: Option<&'a str>,
+    /// Return only once the guest has a network address of its own.
+    wait_network: bool,
 }
 
 /// Boots the emulator on a free port of ddp's range, or on the port given (an emulator of ddp's being started again).
 fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
-    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep } = *asked;
+    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep, wait_network } = *asked;
     let display = if gpu == Some(Gpu::Host) { host_display()? } else { None };
     crate::memory::guard(base_name, min_free, clean)?;
     if !avd_exists(base_name)? {
@@ -638,7 +657,43 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     if slim {
         device["off"] = json!(turn_built_in_apps_off(&adb, &serial, keep));
     }
+    // Without --wait-network one look, so the caller knows: many apps' tests need no network, and the wait costs
+    // about 8 s on every boot and every restart.
+    let patience = if wait_network { NETWORK_PATIENCE } else { Duration::ZERO };
+    device["network"] = match wait_for_network(&adb, &serial, patience) {
+        Some(waited) if wait_network => json!(py::round_f(waited.as_secs_f64(), 1)),
+        Some(_) => json!("up"),
+        None => {
+            if wait_network {
+                crate::warn!(
+                    "ddp: {serial} has no network after {}s: a call to the host (10.0.2.2) or the internet fails until it comes",
+                    NETWORK_PATIENCE.as_secs()
+                );
+            }
+            json!("not yet")
+        }
+    };
     Ok(device)
+}
+
+/// How long `up --wait-network` waits for the guest's network. From the snapshot it came 6.7 to 15 s after the boot
+/// was complete (2026-12-09, five boots); a call made before it got a ConnectException.
+const NETWORK_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Waits until the guest has an IPv4 address of its own (eth0 or wlan0, not loopback). Returns how long that took, or
+/// None when it did not come within `patience`.
+fn wait_for_network(adb: &str, serial: &str, patience: Duration) -> Option<Duration> {
+    let started = Instant::now();
+    loop {
+        let addresses = capture(adb, &["-s", serial, "shell", "ip", "-4", "-o", "addr", "show", "scope", "global"]);
+        if addresses.stdout.contains("inet ") {
+            return Some(started.elapsed());
+        }
+        if started.elapsed() >= patience {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// What `--slim` turns off: built-in apps that run in the background of an idle emulator and that a UI test of
@@ -728,10 +783,12 @@ pub fn restart(id: &str) -> Result<()> {
         clean: old["clean"] == true,
         slim: old["slim"] == true,
         keep: old["keep"].as_str(),
+        wait_network: old["wait_network"] == true,
     };
     let mut fresh = up_android(&asked, Some(port))?;
     // The boot the phases name stays the one `ddp up` did: a restart's time is counted where it happens.
-    for key in ["gpu", "install", "app", "min_free", "hwui", "cold", "clean", "slim", "keep", "boot_s"] {
+    for key in ["gpu", "install", "app", "min_free", "hwui", "cold", "clean", "slim", "keep", "wait_network", "boot_s"]
+    {
         if !old[key].is_null() {
             fresh[key] = old[key].clone();
         }
@@ -1436,6 +1493,45 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn wait_network_waits_for_the_guests_own_address_and_a_plain_up_looks_once() {
+        // A fake adb whose guest has only loopback for its first three answers, then eth0.
+        let folder = std::env::temp_dir().join(format!("ddp-network-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (adb, asked) = (folder.join("adb"), folder.join("asked"));
+        std::fs::write(
+            &adb,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {asked}\n\
+                 [ $(wc -l < {asked}) -gt 3 ] && echo '2: eth0    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0'\n\
+                 exit 0\n",
+                asked = asked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&adb, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let adb = adb.to_str().unwrap();
+        let waited = wait_for_network(adb, "emulator-5560", Duration::from_secs(10)).unwrap();
+        assert!(waited >= Duration::from_millis(750), "{waited:?}");
+        let said = std::fs::read_to_string(&asked).unwrap();
+        assert_eq!(said.lines().count(), 4);
+        assert!(said.lines().all(|line| line == "-s emulator-5560 shell ip -4 -o addr show scope global"));
+
+        let loopback_only = folder.join("loopback-only");
+        std::fs::write(&loopback_only, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&loopback_only, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(
+            wait_for_network(loopback_only.to_str().unwrap(), "emulator-5560", Duration::from_millis(600)),
+            None
+        );
+        // Without --wait-network: one look, no wait.
+        let looked = Instant::now();
+        assert_eq!(wait_for_network(loopback_only.to_str().unwrap(), "emulator-5560", Duration::ZERO), None);
+        assert!(looked.elapsed() < Duration::from_millis(250));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn up_answers_one_json_object_with_json_and_one_line_without() {
         let device = json!({"platform": "android", "device": "emulator-5554", "boot": "ddp_vulkan",
             "renderer": "NVIDIA GeForce RTX 4070 SUPER (Vulkan)", "hwui": "skiagl", "port": 5554, "pid": 7});
@@ -1447,6 +1543,14 @@ mod tests {
             up_answer(&device, 3.8, false),
             "up android emulator-5554 in 3.8s (from the snapshot ddp_vulkan); draws with NVIDIA GeForce RTX 4070 SUPER (Vulkan); debug.hwui.renderer=skiagl"
         );
+        let waited = json!({"platform": "android", "device": "emulator-5554", "boot": "cold", "network": 7.5});
+        assert!(up_answer(&waited, 9.0, false).ends_with("(cold boot); waited 7.5s for the network"));
+        assert_eq!(serde_json::from_str::<Value>(&up_answer(&waited, 9.0, true)).unwrap()["network"], 7.5);
+        let up = json!({"platform": "android", "device": "emulator-5554", "boot": "cold", "network": "up"});
+        assert!(up_answer(&up, 9.0, false).ends_with("(cold boot); network up"));
+        let late = json!({"platform": "android", "device": "emulator-5554", "boot": "cold", "network": "not yet"});
+        assert!(up_answer(&late, 9.0, false).ends_with("(cold boot); network not up yet (--wait-network waits for it)"));
+        assert_eq!(serde_json::from_str::<Value>(&up_answer(&late, 9.0, true)).unwrap()["network"], "not yet");
         let slim = json!({"platform": "android", "device": "emulator-5554", "boot": "cold", "off": ["a.b", "c.d"]});
         assert!(up_answer(&slim, 3.8, false).ends_with("(cold boot); 2 built-in apps off (--slim)"));
         assert_eq!(serde_json::from_str::<Value>(&up_answer(&slim, 3.8, true)).unwrap()["off"], json!(["a.b", "c.d"]));

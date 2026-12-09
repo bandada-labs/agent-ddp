@@ -47,6 +47,8 @@ pub struct Args {
     pub slim: bool,
     /// `up --keep`: the packages `--slim` leaves on, comma separated.
     pub keep: Option<String>,
+    /// `up --wait-network`: return only once the emulator's guest has a network address of its own.
+    pub wait_network: bool,
     /// `up --port`: the emulator's console port, instead of the first free one from 5560.
     pub port: Option<u16>,
     pub name: Option<String>,
@@ -235,6 +237,7 @@ pub fn parser() -> Command {
             .arg(flag("clean", "Android, Linux: when memory is short, end the Gradle daemons Gradle marked idle (as ddp clean does) and look again; kept for a restart"))
             .arg(flag("slim", "Android: turn the emulator's built-in apps off after the boot (search, assistant, messages, Chrome, the dialer...), so their background work does not take CPU from the tests; kept for a restart"))
             .arg(opt("keep", "Android, with --slim: packages to leave on, comma separated (com.android.chrome for a test that opens a link)").requires("slim"))
+            .arg(flag("wait-network", "Android: return only once the guest has a network address of its own (from the snapshot it comes 7 to 15 s after the boot), up to 30 s; kept for a restart"))
             .arg(opt("port", "Android: the emulator's console port, even, 5554 to 5682 (default: the first free one from 5560)")
                 .value_parser(clap::value_parser!(u16))))
         .subcommand(sub("down", "shut down and remove a device `ddp up` made (default: the session's)")
@@ -577,6 +580,7 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         clean: command == "up" && boolean(m, "clean"),
         slim: command == "up" && boolean(m, "slim"),
         keep: if command == "up" { string(m, "keep") } else { None },
+        wait_network: command == "up" && boolean(m, "wait-network"),
         port: number::<u16>(m, "port"),
         name: string(m, "name"),
         on: string(m, "on"),
