@@ -124,6 +124,9 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if args.port.is_some() && platform == "ios" {
         fail!("--port is for the Android emulator: a simulator has no port", "bad_option", "ddp up --platform ios");
     }
+    if args.slim && platform == "ios" {
+        fail!("--slim is for the Android emulator for now", "bad_option", "ddp up --platform ios");
+    }
     if args.hwui.is_some() && platform == "ios" {
         fail!("--hwui is for Android: debug.hwui.renderer is its property", "bad_option", "ddp up --platform ios");
     }
@@ -137,6 +140,8 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             min_free: args.min_free.as_deref(),
             hwui: args.hwui.as_deref(),
             clean: args.clean,
+            slim: args.slim,
+            keep: args.keep.as_deref(),
         };
         up_android(&asked, args.port.map(asked_port).transpose()?)?
     };
@@ -149,6 +154,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
         ("app", &args.app),
         ("min_free", &args.min_free),
         ("hwui", &args.hwui),
+        ("keep", &args.keep),
     ];
     for (key, value) in asked_with {
         if let Some(value) = value {
@@ -160,6 +166,9 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     }
     if args.clean {
         device["clean"] = json!(true);
+    }
+    if args.slim {
+        device["slim"] = json!(true);
     }
     if let Some(port) = args.port {
         device["port"] = json!(port);
@@ -208,7 +217,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
 fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
     if json {
         let mut answer = json!({"platform": device["platform"], "device": device["device"], "seconds": seconds});
-        for key in ["boot", "renderer", "hwui", "port"] {
+        for key in ["boot", "renderer", "hwui", "port", "off"] {
             if !device[key].is_null() {
                 answer[key] = device[key].clone();
             }
@@ -222,7 +231,13 @@ fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
         None => String::new(),
     };
     let hwui = device["hwui"].as_str().map(|hwui| format!("; debug.hwui.renderer={hwui}")).unwrap_or_default();
-    format!("up {} {} in {seconds:.1}s{how}{draws}{hwui}", py::str(&device["platform"]), py::str(&device["device"]))
+    let off =
+        device["off"].as_array().map(|off| format!("; {} built-in apps off (--slim)", off.len())).unwrap_or_default();
+    format!(
+        "up {} {} in {seconds:.1}s{how}{draws}{hwui}{off}",
+        py::str(&device["platform"]),
+        py::str(&device["device"])
+    )
 }
 
 pub fn down(args: &mut Args) -> Result<i32> {
@@ -525,11 +540,15 @@ struct Asked<'a> {
     hwui: Option<&'a str>,
     /// End the idle Gradle daemons when memory is short.
     clean: bool,
+    /// Turn the built-in apps off after the boot.
+    slim: bool,
+    /// The packages `slim` leaves on, comma separated.
+    keep: Option<&'a str>,
 }
 
 /// Boots the emulator on a free port of ddp's range, or on the port given (an emulator of ddp's being started again).
 fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
-    let Asked { base: base_name, gpu, cold, min_free, hwui, clean } = *asked;
+    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep } = *asked;
     let display = if gpu == Some(Gpu::Host) { host_display()? } else { None };
     crate::memory::guard(base_name, min_free, clean)?;
     if !avd_exists(base_name)? {
@@ -616,7 +635,65 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
             );
         }
     }
+    if slim {
+        device["off"] = json!(turn_built_in_apps_off(&adb, &serial, keep));
+    }
     Ok(device)
+}
+
+/// What `--slim` turns off: built-in apps that run in the background of an idle emulator and that a UI test of
+/// another app does not need. On ddp_base (API 36, google_apis) they took 12.4 CPU seconds a minute of an idle
+/// emulator, 4.3 with them off, and about 470 MB of the guest's memory (the host's stays the same: the guest keeps
+/// the pages it touched). The keyboard, the launcher, Settings (the focus check opens it), System UI, Play services
+/// and WebView stay on.
+const SLIM_OFF: [&str; 21] = [
+    "com.android.chrome",
+    "com.google.android.apps.docs",
+    "com.google.android.apps.maps",
+    "com.google.android.apps.messaging",
+    "com.google.android.apps.photos",
+    "com.google.android.apps.safetyhub",
+    "com.google.android.apps.wallpaper",
+    "com.google.android.apps.wellbeing",
+    "com.google.android.apps.youtube.music",
+    "com.google.android.as",
+    "com.google.android.as.oss",
+    "com.google.android.calendar",
+    "com.google.android.contacts",
+    "com.google.android.deskclock",
+    "com.google.android.dialer",
+    "com.google.android.documentsui",
+    "com.google.android.gm",
+    "com.google.android.googlequicksearchbox",
+    "com.google.android.settings.intelligence",
+    "com.google.android.tts",
+    "com.google.android.youtube",
+];
+
+/// Turns the `SLIM_OFF` apps this image has off for the user (`pm disable-user`), but the ones in `keep`. Returns the
+/// ones the package manager then lists as off: an app the image lacks, or one that refused, is not named.
+fn turn_built_in_apps_off(adb: &str, serial: &str, keep: Option<&str>) -> Vec<String> {
+    let kept: Vec<&str> = keep.map(|keep| keep.split(',').map(str::trim).collect()).unwrap_or_default();
+    let shell = |words: &[&str]| capture(adb, &[&["-s", serial, "shell"][..], words].concat()).stdout;
+    let listed = |flag: &str| -> Vec<String> {
+        shell(&["pm", "list", "packages", flag])
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("package:").map(String::from))
+            .collect()
+    };
+    let installed = listed("-e");
+    let wanted: Vec<&str> = SLIM_OFF
+        .into_iter()
+        .filter(|package| !kept.contains(package) && installed.iter().any(|on| on == package))
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    // One shell for all of them: one adb round trip, not twenty.
+    let script: Vec<String> = wanted.iter().map(|package| format!("pm disable-user --user 0 {package}")).collect();
+    shell(&[&script.join("; ")]);
+    let off = listed("-d");
+    wanted.into_iter().filter(|package| off.iter().any(|now| now == package)).map(String::from).collect()
 }
 
 /// Whether `ddp up` made this emulator in this folder, so ddp knows how to start it again.
@@ -649,10 +726,12 @@ pub fn restart(id: &str) -> Result<()> {
         min_free: old["min_free"].as_str().filter(|bar| crate::memory::no_bar(bar)),
         hwui: old["hwui"].as_str(),
         clean: old["clean"] == true,
+        slim: old["slim"] == true,
+        keep: old["keep"].as_str(),
     };
     let mut fresh = up_android(&asked, Some(port))?;
     // The boot the phases name stays the one `ddp up` did: a restart's time is counted where it happens.
-    for key in ["gpu", "install", "app", "min_free", "hwui", "cold", "clean", "boot_s"] {
+    for key in ["gpu", "install", "app", "min_free", "hwui", "cold", "clean", "slim", "keep", "boot_s"] {
         if !old[key].is_null() {
             fresh[key] = old[key].clone();
         }
@@ -1325,6 +1404,38 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
+    fn slim_names_only_the_apps_the_package_manager_lists_off_and_leaves_the_kept_ones() {
+        // A fake adb: Chrome, messaging and the dialer are on the image, messaging refuses to go off.
+        let folder = std::env::temp_dir().join(format!("ddp-slim-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (adb, asked) = (folder.join("adb"), folder.join("asked"));
+        std::fs::write(
+            &adb,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {asked}\ncase \"$*\" in\n\
+                 *'list packages -e'*) printf 'package:com.android.chrome\\npackage:com.google.android.apps.messaging\\npackage:com.google.android.dialer\\npackage:com.example.app\\n';;\n\
+                 *'list packages -d'*) printf 'package:com.google.android.dialer\\n';;\n\
+                 esac\n",
+                asked = asked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&adb, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let off = turn_built_in_apps_off(adb.to_str().unwrap(), "emulator-5560", Some("com.android.chrome, x.y"));
+        assert_eq!(off, vec!["com.google.android.dialer".to_string()]);
+        let said = std::fs::read_to_string(&asked).unwrap();
+        assert!(said.contains("pm disable-user --user 0 com.google.android.apps.messaging"));
+        assert!(!said.contains("disable-user --user 0 com.android.chrome"));
+        assert!(said.lines().all(|line| line.starts_with("-s emulator-5560 shell ")));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut sorted = SLIM_OFF.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, SLIM_OFF.to_vec());
+    }
+
+    #[test]
     fn up_answers_one_json_object_with_json_and_one_line_without() {
         let device = json!({"platform": "android", "device": "emulator-5554", "boot": "ddp_vulkan",
             "renderer": "NVIDIA GeForce RTX 4070 SUPER (Vulkan)", "hwui": "skiagl", "port": 5554, "pid": 7});
@@ -1336,6 +1447,9 @@ mod tests {
             up_answer(&device, 3.8, false),
             "up android emulator-5554 in 3.8s (from the snapshot ddp_vulkan); draws with NVIDIA GeForce RTX 4070 SUPER (Vulkan); debug.hwui.renderer=skiagl"
         );
+        let slim = json!({"platform": "android", "device": "emulator-5554", "boot": "cold", "off": ["a.b", "c.d"]});
+        assert!(up_answer(&slim, 3.8, false).ends_with("(cold boot); 2 built-in apps off (--slim)"));
+        assert_eq!(serde_json::from_str::<Value>(&up_answer(&slim, 3.8, true)).unwrap()["off"], json!(["a.b", "c.d"]));
     }
 
     #[cfg(unix)]
