@@ -16,6 +16,8 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 - `ddp up --base <name>` refuses a base that does not exist (`unknown_base`) instead of making a new AVD under that name and booting it. Only ddp's own base is made on first use.
 - `ddp up --port` refuses a port listed in `~/.ddp/kept-ports` (`port_kept`).
 - Every refused `ddp up` adds a dated line to `~/.ddp/up-refused.log` with its code and reason.
+- `ddp up` on Linux also starts nothing while the host is stalled on memory: every task waited on memory 20% or more of the last minute (`/proc/pressure/memory`, code `low_memory`). `--min-free 0` turns off both bars.
+- The next step of an error names the binary that gave it, so a beta installed as `ddp-beta` says `ddp-beta clean`, not the `ddp` of another version on the PATH.
 
 ### Fixed
 

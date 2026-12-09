@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 /// What an emulator takes beyond its guest's RAM (its own process, the renderer), kept free on top of it.
 const HEADROOM_MB: u64 = 2048;
+/// The share of the last minute in which every task that wanted to run waited on memory, from which `ddp up` starts
+/// nothing. Read every minute on the night of 2026-12-09 (evidence/mem-night-2026-12-09 in the internal repo), the
+/// host peaked at 10.1% with swap full and lost no emulator to memory; the bar is twice that, so it only refuses a
+/// host that is thrashing.
+const STALL_BAR_PERCENT: f64 = 20.0;
 /// How long a Gradle daemon told to stop gets before ddp says it still runs.
 const STOP_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -58,14 +63,44 @@ pub fn guard(avd: &str, min_free: Option<&str>) -> Result<()> {
             guest + HEADROOM_MB,
             format!("{} for {avd}'s guest and {} beside it", gigabytes(guest), gigabytes(HEADROOM_MB)),
         ),
-        (None, None) => return Ok(()),
+        (None, None) => (0, String::new()),
     };
-    let Some(available) = available_mb().filter(|available| *available < needed) else {
+    if min_free.is_some() && needed == 0 {
         return Ok(());
-    };
+    }
+    let available = available_mb();
+    if let Some(short) = available.filter(|available| *available < needed) {
+        let (held, next) = what_idle_daemons_hold("set the bar yourself: --min-free <GB> (0 for none)");
+        fail!(
+            format!(
+                "no emulator started: {} of memory available, {} needed ({why}){held}",
+                gigabytes(short),
+                gigabytes(needed)
+            ),
+            "low_memory",
+            next
+        );
+    }
+    if let Some(minute) = stalled_past_bar(&std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default()) {
+        let (held, next) = what_idle_daemons_hold("wait until it settles, or boot anyway: --min-free 0");
+        let left = available.map(|mb| format!(", {} available", gigabytes(mb))).unwrap_or_default();
+        fail!(
+            format!(
+                "no emulator started: all tasks stalled on memory {minute:.1}% of the last minute \
+                 (the bar is {STALL_BAR_PERCENT:.0}%){left}{held}"
+            ),
+            "low_memory",
+            next
+        );
+    }
+    Ok(())
+}
+
+/// The idle Gradle daemons' memory for a refusal, and its next step: `ddp clean` when there are some, else `otherwise`.
+fn what_idle_daemons_hold(otherwise: &str) -> (String, String) {
     let idle = idle_gradle_daemons();
-    let (held, next) = if idle.is_empty() {
-        (String::new(), "free some memory, or set the bar yourself: --min-free <GB> (0 for none)".to_string())
+    if idle.is_empty() {
+        (String::new(), format!("free some memory, or {otherwise}"))
     } else {
         let total = idle.iter().map(|daemon| daemon.resident_mb).sum();
         let plural = if idle.len() == 1 { "" } else { "s" };
@@ -78,16 +113,19 @@ pub fn guard(avd: &str, min_free: Option<&str>) -> Result<()> {
             ),
             "ddp clean, then the same command".to_string(),
         )
-    };
-    fail!(
-        format!(
-            "no emulator started: {} of memory available, {} needed ({why}){held}",
-            gigabytes(available),
-            gigabytes(needed)
-        ),
-        "low_memory",
-        next
-    )
+    }
+}
+
+/// The last minute's full stall when it reaches the bar, from /proc/pressure/memory's text.
+fn stalled_past_bar(pressure: &str) -> Option<f64> {
+    full_stall(pressure, "avg60=").filter(|minute| *minute >= STALL_BAR_PERCENT)
+}
+
+/// The kernel's `full` line of /proc/pressure/memory for one window (`avg60=`): the percent of time every task that
+/// wanted to run waited on memory. None on a kernel without PSI.
+fn full_stall(pressure: &str, window: &str) -> Option<f64> {
+    let stalled = pressure.lines().find_map(|line| line.strip_prefix("full "))?;
+    stalled.split_whitespace().find_map(|field| field.strip_prefix(window)?.parse().ok())
 }
 
 struct GradleDaemon {
@@ -155,11 +193,7 @@ fn note_from(emulator_log: &str, meminfo: &str, pressure: &str) -> String {
             host.push(format!("swap {} of {} used", gigabytes((total - free) / 1024), gigabytes(total / 1024)));
         }
     }
-    // The kernel's `full` line: the share of time every task that wanted to run waited on memory.
-    let stalled = pressure.lines().find_map(|line| line.strip_prefix("full "));
-    let share =
-        |window: &str| stalled?.split_whitespace().find_map(|field| field.strip_prefix(window)?.parse::<f64>().ok());
-    if let (Some(minute), Some(five)) = (share("avg60="), share("avg300=")) {
+    if let (Some(minute), Some(five)) = (full_stall(pressure, "avg60="), full_stall(pressure, "avg300=")) {
         host.push(format!("all tasks stalled on memory {minute:.1}% of the last minute, {five:.1}% of 5 minutes"));
     }
     if host.is_empty() {
@@ -249,5 +283,25 @@ mod tests {
             " Its log says 'detected a hanging thread'; this host now: 8.0 GB of memory available, swap 15.4 GB of 15.5 GB used."
         );
         assert_eq!(note_from(log, "", ""), "");
+    }
+
+    #[test]
+    fn up_stops_only_on_a_host_stalled_past_the_bar() {
+        // The worst minute of the night of 2026-12-09 (01:02 CST, swap full), when no emulator was lost.
+        let worst_night =
+            "some avg10=13.48 avg60=11.90 avg300=5.25 total=1\nfull avg10=11.18 avg60=10.10 avg300=4.10 total=1\n";
+        assert_eq!(stalled_past_bar(worst_night), None);
+        let thrashing =
+            "some avg10=41.00 avg60=33.20 avg300=9.00 total=1\nfull avg10=38.50 avg60=27.45 avg300=8.10 total=1\n";
+        assert_eq!(stalled_past_bar(thrashing), Some(27.45));
+        assert_eq!(
+            stalled_past_bar(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=20.00 avg300=0.00 total=0\n"
+            ),
+            Some(20.0)
+        );
+        // A kernel without PSI, or a `some` line alone: nothing to go on, so nothing is refused.
+        assert_eq!(stalled_past_bar(""), None);
+        assert_eq!(stalled_past_bar("some avg10=90.00 avg60=90.00 avg300=90.00 total=1\n"), None);
     }
 }
