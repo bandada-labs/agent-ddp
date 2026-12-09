@@ -26,6 +26,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Fixed
 
+- `ddp set orientation` on Android comes back once the screen has turned and holds still for 300 ms (up to 3 s), when there is a session or `--device` to look at. It came back right away, `wait text` found the element at its new place while the screen still turned, and a tap then was dropped and exited 0.
 - `ddp wait` ends by its `--timeout`, counted from the command's start. On an app that sent no frames (a blocked main thread), it ran past the timeout by the connect time plus half a second, so a caller with the same timeout stopped ddp before its answer.
 - `ddp open <link>` on Android passes the whole link to the app. adb hands the command to the device's shell as one line, so a link with `&` was cut there and the rest ran as a second command.
 - An emulator started again after it died asks room for itself only (its AVD's RAM plus 2 GB). It asked for the first boot's `--min-free`, which can hold room for two emulators, so the restart was refused with enough memory for one.

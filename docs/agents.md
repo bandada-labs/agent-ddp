@@ -334,7 +334,7 @@ Every refused `up` adds one line to `~/.ddp/up-refused.log`: the UTC time, the o
 
 ### device actions
 
-`set location LAT,LON` moves the device: `simctl location` on iOS, the emulator console's `geo fix` on Android (an emulator only). `set orientation portrait|landscape` turns Android's auto-rotate off and sets the rotation; the simulator has no public way to rotate from the host, so ddp refuses there. For a time zone on iOS, launch with `ddp launch --env TZ=America/Bogota`.
+`set location LAT,LON` moves the device: `simctl location` on iOS, the emulator console's `geo fix` on Android (an emulator only). `set orientation portrait|landscape` turns Android's auto-rotate off, sets the rotation and comes back once the screen holds still for 300 ms (up to 3 s), since a touch while the screen turns is dropped; the simulator has no public way to rotate from the host, so ddp refuses there. For a time zone on iOS, launch with `ddp launch --env TZ=America/Bogota`.
 
 `biometric enroll|match|fail` does what the simulator's and emulator's own menus do: Face ID enrollment and a matching or failing face on iOS, a finger touch on the emulator (`match` touches finger 1, the one enrolled first in Settings; `fail` touches one not enrolled). Android enrolls only through Settings. Neither platform confirms, so ddp says it sent it: check what the app shows next.
 

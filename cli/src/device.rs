@@ -1916,8 +1916,38 @@ pub fn settings(args: &mut Args) -> Result<i32> {
         }
     }
     let relaunch = what == "locale" || (what == "reduce-motion" && platform == "ios");
-    say!("{what} {value} on {platform} {device}{}", if relaunch { "; relaunch the app to see it" } else { "" });
+    let settled = if what == "orientation" { settle_after_rotation(args) } else { "" };
+    say!(
+        "{what} {value} on {platform} {device}{}{settled}",
+        if relaunch { "; relaunch the app to see it" } else { "" }
+    );
     Ok(0)
+}
+
+/// Android takes the new rotation at once and turns the screen in the next second or so. A touch in that time is
+/// dropped while tap still exits 0 (mb-9gi9b), so `set orientation` comes back once the screen holds still for 300 ms.
+/// Only when there is a screen to look at: the library's session, or the app without it (--device).
+fn settle_after_rotation(args: &Args) -> &'static str {
+    let mut settle = Args {
+        by: None,
+        value: None,
+        gone: false,
+        ignore: Vec::new(),
+        settled: Some("300ms".into()),
+        timeout: "3s".into(),
+        ..args.clone()
+    };
+    let without_library = crate::runner::device_mode(&settle);
+    if !without_library && live_session(&settle).is_none() {
+        return "";
+    }
+    state::push_capture(false);
+    let settled = if without_library { crate::runner::wait(&settle) } else { wait(&mut settle) };
+    state::pop_capture();
+    match settled {
+        Ok(_) => "; the screen settled",
+        Err(_) => "; the screen was still changing after 3s, wait --settled before a touch",
+    }
 }
 
 /// Back: Android's Back key; on iOS the edge swipe UIKit turns into "back", with the library's real finger.
