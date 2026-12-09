@@ -958,6 +958,18 @@ with tempfile.TemporaryDirectory() as directory:
         from_warn.stdout + from_warn.stderr
     from_debug = ddp_in(directory, *since, "--level", "debug", "--grep", "sample", env=logs_host)
     assert len(from_debug.stdout.splitlines()) == 4 and "started" in from_debug.stdout, from_debug.stdout + from_debug.stderr
+    # adb joins a shell command's arguments into one line for the device's shell, so a link's & would end the command
+    # there and the app would get the link cut short (every chaos link with & failed, 2026-12-08): ddp quotes it.
+    open_adb = Path(directory, "links", "adb")
+    open_adb.parent.mkdir()
+    open_log = Path(directory, "links.log")
+    open_adb.write_text(f"#!/bin/sh\necho \"$*\" >> {open_log}\necho 'Starting: Intent {{ act=android.intent.action.VIEW }}'\n")
+    open_adb.chmod(0o755)
+    link = "myapp://open?app=bills&screen=it's"
+    opened = ddp_in(directory, "open", link, "--device", "links-fake", "--app", "dev.example",
+                    env={"PATH": f"{open_adb.parent}:{os.environ['PATH']}"})
+    assert opened.returncode == 0 and f"opened {link} on android links-fake" in opened.stdout, opened.stdout + opened.stderr
+    assert "-d 'myapp://open?app=bills&screen=it'\\''s' -p 'dev.example'" in open_log.read_text(), open_log.read_text()
     double = ddp_in(directory, "double-tap", "10,10", "--device", "runner-fake", env=host)
     assert double.returncode == 0 and re.fullmatch(r"double-tap 10,10 on runner-fake in \d+ms; nothing changed within 1000ms; no checks \(no SDK\)\n", double.stdout), double.stdout + double.stderr
     ddp_in(directory, "swipe", "Save", "0,0", "--for", "200ms", "--device", "runner-fake", env=host)

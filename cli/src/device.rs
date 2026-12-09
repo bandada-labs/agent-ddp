@@ -2197,11 +2197,19 @@ pub fn open_url(args: &mut Args) -> Result<i32> {
     let result = if platform == "ios" {
         capture("xcrun", &["simctl", "openurl", &device, &url])
     } else {
-        let mut command =
-            vec!["-s", device.as_str(), "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", &url];
+        // adb joins these into one line for the device's shell: quoted, a link's `&` or `?` stays part of the link.
+        let quoted_url = crate::live::shell_quoted(&url);
+        let mut command = vec![
+            "-s".to_string(),
+            device.clone(),
+            "shell".into(),
+            "am start -W -a android.intent.action.VIEW -d".into(),
+        ];
+        command.push(quoted_url);
         if let Some(app) = &app {
-            command.extend(["-p", app.as_str()]);
+            command.extend(["-p".into(), crate::live::shell_quoted(app)]);
         }
+        let command: Vec<&str> = command.iter().map(String::as_str).collect();
         capture(&adb_path()?, &command)
     };
     if result.code != 0 || result.stdout.contains("Error") {

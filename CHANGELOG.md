@@ -19,6 +19,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 ### Fixed
 
 - `ddp wait` ends by its `--timeout`, counted from the command's start. On an app that sent no frames (a blocked main thread), it ran past the timeout by the connect time plus half a second, so a caller with the same timeout stopped ddp before its answer.
+- `ddp open <link>` on Android passes the whole link to the app. adb hands the command to the device's shell as one line, so a link with `&` was cut there and the rest ran as a second command.
 
 ## 0.6.4 (2026-12-05)
 
