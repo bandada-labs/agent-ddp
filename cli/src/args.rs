@@ -41,6 +41,8 @@ pub struct Args {
     pub rerun_failed: bool,
     /// `up --min-free`: the memory that has to be available before the emulator starts.
     pub min_free: Option<String>,
+    /// `up --clean`: end the idle Gradle daemons when memory is short, then look again.
+    pub clean: bool,
     /// `up --port`: the emulator's console port, instead of the first free one from 5560.
     pub port: Option<u16>,
     pub name: Option<String>,
@@ -226,6 +228,7 @@ pub fn parser() -> Command {
             .arg(flag("cold", "Android: boot without a snapshot (slower; for when a snapshot's state is in doubt)"))
             .arg(opt("hwui", "Android: what the apps in the guest draw with (the property debug.hwui.renderer), set after the boot").value_parser(["skiagl", "skiavk"]))
             .arg(opt("min-free", "Android, Linux: refuse to boot with less memory available than this, in GB (default: the AVD's RAM + 2; 0 for no bar, and no stall bar either)"))
+            .arg(flag("clean", "Android, Linux: when memory is short, end the Gradle daemons Gradle marked idle (as ddp clean does) and look again; kept for a restart"))
             .arg(opt("port", "Android: the emulator's console port, even, 5554 to 5682 (default: the first free one from 5560)")
                 .value_parser(clap::value_parser!(u16))))
         .subcommand(sub("down", "shut down and remove a device `ddp up` made (default: the session's)")
@@ -565,6 +568,7 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         no_focus_check: boolean(m, "no-focus-check"),
         rerun_failed: boolean(m, "rerun-failed"),
         min_free: string(m, "min-free"),
+        clean: command == "up" && boolean(m, "clean"),
         port: number::<u16>(m, "port"),
         name: string(m, "name"),
         on: string(m, "on"),

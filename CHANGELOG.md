@@ -17,12 +17,14 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 - `ddp up --port` refuses a port listed in `~/.ddp/kept-ports` (`port_kept`).
 - Every refused `ddp up` adds a dated line to `~/.ddp/up-refused.log` with its code and reason.
 - `ddp up` on Linux also starts nothing while the host is stalled on memory: every task waited on memory 20% or more of the last minute (`/proc/pressure/memory`, code `low_memory`). `--min-free 0` turns off both bars.
+- `ddp up --clean` ends the idle Gradle daemons when memory is short and looks again, before it refuses. A restart keeps it.
 - The next step of an error names the binary that gave it, so a beta installed as `ddp-beta` says `ddp-beta clean`, not the `ddp` of another version on the PATH.
 
 ### Fixed
 
 - `ddp wait` ends by its `--timeout`, counted from the command's start. On an app that sent no frames (a blocked main thread), it ran past the timeout by the connect time plus half a second, so a caller with the same timeout stopped ddp before its answer.
 - `ddp open <link>` on Android passes the whole link to the app. adb hands the command to the device's shell as one line, so a link with `&` was cut there and the rest ran as a second command.
+- An emulator started again after it died asks room for itself only (its AVD's RAM plus 2 GB). It asked for the first boot's `--min-free`, which can hold room for two emulators, so the restart was refused with enough memory for one.
 - `ddp launch` on Android no longer reports a failed launch when `am start` ends after "Starting:" without saying how the start went, while Android has the app in front. A launch that did fail says am's exit code.
 
 ## 0.6.4 (2026-12-05)

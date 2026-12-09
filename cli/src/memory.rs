@@ -46,9 +46,15 @@ fn gigabytes(mb: u64) -> String {
     format!("{:.1} GB", mb as f64 / 1024.0)
 }
 
-/// Stops `ddp up` before the boot when less memory is available than the emulator needs: its guest RAM plus
-/// headroom, or the bar `--min-free` sets (0 for none). Silent where the amounts cannot be read.
-pub fn guard(avd: &str, min_free: Option<&str>) -> Result<()> {
+/// Whether a `--min-free` value asks for no bar at all.
+pub fn no_bar(bar: &str) -> bool {
+    megabytes(bar, 1024.0) == Some(0)
+}
+
+/// Stops `ddp up` before the boot when less memory is available than the emulator needs (its guest RAM plus
+/// headroom, or the bar `--min-free` sets; 0 for none), or while the host is stalled on memory. With `clean`, the
+/// idle Gradle daemons are ended first and the memory read again. Silent where the amounts cannot be read.
+pub fn guard(avd: &str, min_free: Option<&str>, clean: bool) -> Result<()> {
     let guest = crate::up::avd_folder(avd)
         .and_then(|folder| std::fs::read_to_string(folder.join("config.ini")).ok())
         .and_then(|config| guest_ram_mb(&config));
@@ -68,32 +74,65 @@ pub fn guard(avd: &str, min_free: Option<&str>) -> Result<()> {
     if min_free.is_some() && needed == 0 {
         return Ok(());
     }
+    let refused = room_for_emulator(
+        clean,
+        || shortage(needed, &why),
+        || end_idle_gradle_daemons(&idle_gradle_daemons(), |line| crate::warn!("ddp: {line}")),
+    );
+    let Err((reason, otherwise)) = refused else {
+        return Ok(());
+    };
+    let (held, next) = what_idle_daemons_hold(otherwise);
+    fail!(format!("{reason}{held}"), "low_memory", next)
+}
+
+/// The refusal, if the host has no room: read the shortage, and with `clean` end the idle daemons and read it once
+/// more. Err holds the reason and the step to offer when no idle daemon is left.
+fn room_for_emulator(
+    clean: bool,
+    shortage: impl Fn() -> Option<Shortage>,
+    end_idle: impl FnOnce() -> Freed,
+) -> std::result::Result<(), (String, &'static str)> {
+    let Some(short) = shortage() else {
+        return Ok(());
+    };
+    if !clean {
+        return Err((format!("no emulator started: {}", short.reason), short.otherwise));
+    }
+    let freed = end_idle();
+    if freed.count == 0 {
+        return Err((format!("no emulator started: {}", short.reason), short.otherwise));
+    }
+    match shortage() {
+        None => Ok(()),
+        Some(still) => {
+            Err((format!("no emulator started after ending {}: {}", freed.daemons(), still.reason), still.otherwise))
+        }
+    }
+}
+
+/// Why the host has no room for an emulator now, and the step to offer when no idle Gradle daemon holds memory.
+struct Shortage {
+    reason: String,
+    otherwise: &'static str,
+}
+
+fn shortage(needed: u64, why: &str) -> Option<Shortage> {
     let available = available_mb();
     if let Some(short) = available.filter(|available| *available < needed) {
-        let (held, next) = what_idle_daemons_hold("set the bar yourself: --min-free <GB> (0 for none)");
-        fail!(
-            format!(
-                "no emulator started: {} of memory available, {} needed ({why}){held}",
-                gigabytes(short),
-                gigabytes(needed)
-            ),
-            "low_memory",
-            next
-        );
+        return Some(Shortage {
+            reason: format!("{} of memory available, {} needed ({why})", gigabytes(short), gigabytes(needed)),
+            otherwise: "set the bar yourself: --min-free <GB> (0 for none)",
+        });
     }
-    if let Some(minute) = stalled_past_bar(&std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default()) {
-        let (held, next) = what_idle_daemons_hold("wait until it settles, or boot anyway: --min-free 0");
-        let left = available.map(|mb| format!(", {} available", gigabytes(mb))).unwrap_or_default();
-        fail!(
-            format!(
-                "no emulator started: all tasks stalled on memory {minute:.1}% of the last minute \
-                 (the bar is {STALL_BAR_PERCENT:.0}%){left}{held}"
-            ),
-            "low_memory",
-            next
-        );
-    }
-    Ok(())
+    let minute = stalled_past_bar(&std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default())?;
+    let left = available.map(|mb| format!(", {} available", gigabytes(mb))).unwrap_or_default();
+    Some(Shortage {
+        reason: format!(
+            "all tasks stalled on memory {minute:.1}% of the last minute (the bar is {STALL_BAR_PERCENT:.0}%){left}"
+        ),
+        otherwise: "wait until it settles, or boot anyway: --min-free 0",
+    })
 }
 
 /// The idle Gradle daemons' memory for a refusal, and its next step: `ddp clean` when there are some, else `otherwise`.
@@ -111,7 +150,7 @@ fn what_idle_daemons_hold(otherwise: &str) -> (String, String) {
                 if idle.len() == 1 { "s" } else { "" },
                 gigabytes(total)
             ),
-            "ddp clean, then the same command".to_string(),
+            "ddp clean, then the same command (or add --clean)".to_string(),
         )
     }
 }
@@ -208,10 +247,35 @@ pub fn clean(_args: &mut Args) -> Result<i32> {
         fail!("ddp clean reads /proc to find what was left behind: Linux only", "not_supported");
     }
     let idle = idle_gradle_daemons();
-    let mut freed = 0;
-    for daemon in &idle {
+    let freed = end_idle_gradle_daemons(&idle, |line| say!("{line}"));
+    let available = available_mb().map(|mb| format!("; {} available now", gigabytes(mb))).unwrap_or_default();
+    if idle.is_empty() {
+        say!("clean: no idle Gradle daemon{available}");
+    } else {
+        say!("clean: {} freed{available}", gigabytes(freed.resident_mb));
+    }
+    Ok(0)
+}
+
+/// The idle Gradle daemons that did end, and the memory they held.
+struct Freed {
+    count: usize,
+    resident_mb: u64,
+}
+
+impl Freed {
+    fn daemons(&self) -> String {
+        let plural = if self.count == 1 { "" } else { "s" };
+        format!("{} idle Gradle daemon{plural} ({})", self.count, gigabytes(self.resident_mb))
+    }
+}
+
+/// Ends each daemon with the signal `gradle --stop` ends it with too (an idle daemon closes its caches and exits),
+/// and tells `report` one line per daemon.
+fn end_idle_gradle_daemons(idle: &[GradleDaemon], report: impl Fn(&str)) -> Freed {
+    let mut freed = Freed { count: 0, resident_mb: 0 };
+    for daemon in idle {
         let process = format!("/proc/{}", daemon.pid);
-        // The signal `gradle --stop` ends in too: an idle daemon closes its caches and exits.
         capture("kill", &[&daemon.pid.to_string()]);
         let deadline = Instant::now() + STOP_PATIENCE;
         while Path::new(&process).exists() && Instant::now() < deadline {
@@ -219,23 +283,17 @@ pub fn clean(_args: &mut Args) -> Result<i32> {
         }
         let held = gigabytes(daemon.resident_mb);
         if Path::new(&process).exists() {
-            say!(
+            report(&format!(
                 "idle Gradle daemon {} (Gradle {}) was told to stop and still runs: {held}",
-                daemon.pid,
-                daemon.version
-            );
+                daemon.pid, daemon.version
+            ));
         } else {
-            freed += daemon.resident_mb;
-            say!("ended idle Gradle daemon {} (Gradle {}): {held}", daemon.pid, daemon.version);
+            freed.count += 1;
+            freed.resident_mb += daemon.resident_mb;
+            report(&format!("ended idle Gradle daemon {} (Gradle {}): {held}", daemon.pid, daemon.version));
         }
     }
-    let available = available_mb().map(|mb| format!("; {} available now", gigabytes(mb))).unwrap_or_default();
-    if idle.is_empty() {
-        say!("clean: no idle Gradle daemon{available}");
-    } else {
-        say!("clean: {} freed{available}", gigabytes(freed));
-    }
-    Ok(0)
+    freed
 }
 
 #[cfg(test)]
@@ -283,6 +341,53 @@ mod tests {
             " Its log says 'detected a hanging thread'; this host now: 8.0 GB of memory available, swap 15.4 GB of 15.5 GB used."
         );
         assert_eq!(note_from(log, "", ""), "");
+    }
+
+    fn short(reason: &str) -> Option<Shortage> {
+        Some(Shortage { reason: reason.to_string(), otherwise: "set the bar yourself" })
+    }
+
+    #[test]
+    fn clean_ends_idle_daemons_only_when_short_and_looks_again() {
+        // The night of 2026-12-09: 8.6 GB available against 10 GB, two idle daemons holding 1.9 GB.
+        let before = "8.6 GB of memory available, 10.0 GB needed (--min-free)";
+        let two = || Freed { count: 2, resident_mb: 1946 };
+        let never = || -> Freed { panic!("no daemon is ended without --clean or while there is room") };
+        assert_eq!(room_for_emulator(true, || None, never), Ok(()));
+        assert_eq!(
+            room_for_emulator(false, || short(before), never),
+            Err((format!("no emulator started: {before}"), "set the bar yourself"))
+        );
+        let looks = std::cell::Cell::new(0);
+        let room_after_ending = || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                short(before)
+            } else {
+                None
+            }
+        };
+        assert_eq!(room_for_emulator(true, room_after_ending, two), Ok(()));
+        assert_eq!(
+            room_for_emulator(true, || short("9.1 GB of memory available, 11.5 GB needed (--min-free)"), two),
+            Err((
+                "no emulator started after ending 2 idle Gradle daemons (1.9 GB): 9.1 GB of memory available, 11.5 GB \
+                 needed (--min-free)"
+                    .to_string(),
+                "set the bar yourself"
+            ))
+        );
+        let none_idle = || Freed { count: 0, resident_mb: 0 };
+        assert_eq!(
+            room_for_emulator(true, || short(before), none_idle),
+            Err((format!("no emulator started: {before}"), "set the bar yourself"))
+        );
+    }
+
+    #[test]
+    fn a_restart_keeps_only_a_bar_of_none() {
+        assert!(no_bar("0") && no_bar("0g") && no_bar("0.0"));
+        assert!(!no_bar("11.5") && !no_bar("lots"));
     }
 
     #[test]

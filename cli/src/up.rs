@@ -136,6 +136,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             cold: args.cold,
             min_free: args.min_free.as_deref(),
             hwui: args.hwui.as_deref(),
+            clean: args.clean,
         };
         up_android(&asked, args.port.map(asked_port).transpose()?)?
     };
@@ -156,6 +157,9 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     }
     if args.cold {
         device["cold"] = json!(true);
+    }
+    if args.clean {
+        device["clean"] = json!(true);
     }
     if let Some(port) = args.port {
         device["port"] = json!(port);
@@ -519,13 +523,15 @@ struct Asked<'a> {
     min_free: Option<&'a str>,
     /// `debug.hwui.renderer`, what the apps in the guest draw with.
     hwui: Option<&'a str>,
+    /// End the idle Gradle daemons when memory is short.
+    clean: bool,
 }
 
 /// Boots the emulator on a free port of ddp's range, or on the port given (an emulator of ddp's being started again).
 fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
-    let Asked { base: base_name, gpu, cold, min_free, hwui } = *asked;
+    let Asked { base: base_name, gpu, cold, min_free, hwui, clean } = *asked;
     let display = if gpu == Some(Gpu::Host) { host_display()? } else { None };
-    crate::memory::guard(base_name, min_free)?;
+    crate::memory::guard(base_name, min_free, clean)?;
     if !avd_exists(base_name)? {
         // Only ddp's own base is made on first use: a mistyped --base must not cost a new AVD and a boot.
         if base_name != ANDROID_BASE {
@@ -638,12 +644,15 @@ pub fn restart(id: &str) -> Result<()> {
         base: old["base"].as_str().unwrap_or(ANDROID_BASE),
         gpu: old["gpu"].as_str().map(Gpu::named),
         cold: old["cold"] == true,
-        min_free: old["min_free"].as_str(),
+        // The bar a first boot asked for may hold room for other emulators too; this one's own is freed by now, so a
+        // restart asks only for itself (the AVD's RAM and headroom). A boot asked with no bar keeps none.
+        min_free: old["min_free"].as_str().filter(|bar| crate::memory::no_bar(bar)),
         hwui: old["hwui"].as_str(),
+        clean: old["clean"] == true,
     };
     let mut fresh = up_android(&asked, Some(port))?;
     // The boot the phases name stays the one `ddp up` did: a restart's time is counted where it happens.
-    for key in ["gpu", "install", "app", "min_free", "hwui", "cold", "boot_s"] {
+    for key in ["gpu", "install", "app", "min_free", "hwui", "cold", "clean", "boot_s"] {
         if !old[key].is_null() {
             fresh[key] = old[key].clone();
         }
