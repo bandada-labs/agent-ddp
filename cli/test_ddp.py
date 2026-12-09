@@ -1176,6 +1176,18 @@ with tempfile.TemporaryDirectory() as directory:
         and "is gone. Its OpenGL context on the graphics card was lost (--gpu host); --gpu vulkan does not draw through it." in died.stderr \
         and "next: ddp down emulator-5998, then ddp up --platform android --gpu vulkan" in died.stderr, died.stderr
     assert '"code": "emulator_died"' in ddp_in(directory, "tap", "button", "--session", "dead", "--json", env=host).stdout
+    # One whose watchdog said a thread hung (a host short of memory, 2026-12-08): the host's memory as /proc gives it.
+    starved = Path(directory, ".ddp", "sessions", "starved")
+    starved.mkdir(parents=True)
+    (starved / "emulator-5996.log").write_text("ERROR | detected a hanging thread 'QEMU2 CPU0 thread'. No response for 15506 ms\n")
+    (starved / "devices.json").write_text(json.dumps([{"platform": "android", "device": "emulator-5996", "name": "ddp_base",
+                                                       "pid": 4194001, "log": str(starved / "emulator-5996.log"), "gpu": "vulkan"}]))
+    (starved / "session.json").write_text(json.dumps({"platform": "android", "app": "fake", "device": "emulator-5996", "port": 1}))
+    starved_tap = ddp_in(directory, "tap", "button", "--session", "starved", env=host)
+    if Path("/proc/meminfo").exists():
+        assert re.search(r"is gone\. Its log says 'detected a hanging thread'; this host now: \d+\.\d GB of memory available", starved_tap.stderr), starved_tap.stderr
+    assert "OpenGL" not in starved_tap.stderr and "next: ddp down emulator-5996" in starved_tap.stderr, starved_tap.stderr
+    assert ddp_in(directory, "down", "--session", "starved", env=host).returncode == 0
     assert "android emulator-5998: died, its process is gone (ddp down emulator-5998 clears it); ddp up made it" in \
         ddp_in(directory, "devices", "--session", "dead", env=host).stdout
     dead_doctor = ddp_in(directory, "doctor", "emulator-5998", "--app", "fake", "--platform", "android", "--session", "dead", env=host)

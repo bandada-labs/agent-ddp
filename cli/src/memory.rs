@@ -130,6 +130,44 @@ fn idle_gradle_daemons() -> Vec<GradleDaemon> {
         .collect()
 }
 
+/// The emulator's own watchdog line when one of its threads stops answering for seconds.
+const HUNG_THREAD: &str = "detected a hanging thread";
+
+/// For an emulator that ended or froze after its log said a thread hung: the host's memory as the machine gives it
+/// now, so the reader can see a host short of memory. Empty when the log says no such thing or /proc cannot be read.
+/// It states what the machine reports and never says the memory was the cause.
+pub fn hung_thread_note(emulator_log: &str) -> String {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let pressure = std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
+    note_from(emulator_log, &meminfo, &pressure)
+}
+
+fn note_from(emulator_log: &str, meminfo: &str, pressure: &str) -> String {
+    if !emulator_log.contains(HUNG_THREAD) {
+        return String::new();
+    }
+    let mut host = Vec::new();
+    if let Some(available) = field_kb(meminfo, "MemAvailable:") {
+        host.push(format!("{} of memory available", gigabytes(available / 1024)));
+    }
+    if let (Some(total), Some(free)) = (field_kb(meminfo, "SwapTotal:"), field_kb(meminfo, "SwapFree:")) {
+        if total > 0 {
+            host.push(format!("swap {} of {} used", gigabytes((total - free) / 1024), gigabytes(total / 1024)));
+        }
+    }
+    // The kernel's `full` line: the share of time every task that wanted to run waited on memory.
+    let stalled = pressure.lines().find_map(|line| line.strip_prefix("full "));
+    let share =
+        |window: &str| stalled?.split_whitespace().find_map(|field| field.strip_prefix(window)?.parse::<f64>().ok());
+    if let (Some(minute), Some(five)) = (share("avg60="), share("avg300=")) {
+        host.push(format!("all tasks stalled on memory {minute:.1}% of the last minute, {five:.1}% of 5 minutes"));
+    }
+    if host.is_empty() {
+        return String::new();
+    }
+    format!(" Its log says '{HUNG_THREAD}'; this host now: {}.", host.join(", "))
+}
+
 /// `ddp clean`: ends the idle Gradle daemons and says what memory that freed.
 pub fn clean(_args: &mut Args) -> Result<i32> {
     if !Path::new("/proc/meminfo").exists() {
@@ -190,5 +228,26 @@ mod tests {
             Some(true)
         );
         assert_eq!(marked_idle("[DEBUG] daemon started\n"), None);
+    }
+
+    #[test]
+    fn a_hung_thread_note_gives_the_hosts_memory_only_when_the_emulator_said_so() {
+        // Read on the PC at 19:21Z 2026-12-08, when emulator-5560's watchdog ended it.
+        let log = "INFO | Created VkDevice\nERROR | detected a hanging thread 'QEMU2 CPU0 thread'. No response for 15506 ms\n";
+        let meminfo = "MemTotal:       32738304 kB\nMemAvailable:    8388608 kB\nSwapTotal:      16223228 kB\nSwapFree:          36864 kB\n";
+        let pressure = "some avg10=0.01 avg60=0.73 avg300=0.99 total=14863149679\n\
+                        full avg10=0.01 avg60=0.55 avg300=0.76 total=12618573149\n";
+        assert_eq!(
+            note_from(log, meminfo, pressure),
+            " Its log says 'detected a hanging thread'; this host now: 8.0 GB of memory available, swap 15.4 GB of 15.5 GB \
+             used, all tasks stalled on memory 0.6% of the last minute, 0.8% of 5 minutes."
+        );
+        assert_eq!(note_from("INFO | Successfully loaded snapshot\n", meminfo, pressure), "");
+        // No pressure file (a kernel without PSI): what can be read, and nothing made up.
+        assert_eq!(
+            note_from(log, meminfo, ""),
+            " Its log says 'detected a hanging thread'; this host now: 8.0 GB of memory available, swap 15.4 GB of 15.5 GB used."
+        );
+        assert_eq!(note_from(log, "", ""), "");
     }
 }

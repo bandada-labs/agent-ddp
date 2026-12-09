@@ -806,7 +806,8 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
             let how = status.code().map(|code| format!("exit {code}")).unwrap_or_else(|| "ended by a signal".into());
             fail!(
                 format!(
-                    "the emulator ended before {serial} booted ({how}); it said:{}",
+                    "the emulator ended before {serial} booted ({how}).{} It said:{}",
+                    crate::memory::hung_thread_note(&std::fs::read_to_string(&emulator.log_file).unwrap_or_default()),
                     last_words(&emulator.log_file)
                 ),
                 "emulator_died",
@@ -1096,8 +1097,11 @@ pub fn lost_emulator(id: &str) -> Option<Failure> {
     let cause = if device["gpu"] == "host" && lost_gl_context(&device) {
         next = next.replace("--gpu host", "--gpu vulkan");
         " Its OpenGL context on the graphics card was lost (--gpu host); --gpu vulkan does not draw through it."
+            .to_string()
     } else {
-        ""
+        // A watchdog line from the emulator (a host short of memory, 2026-12-08): what the host reports now.
+        let log = device["log"].as_str().and_then(|log| std::fs::read_to_string(log).ok()).unwrap_or_default();
+        crate::memory::hung_thread_note(&log)
     };
     if !emulator_runs(&device)? {
         return Some(failure(
@@ -1116,7 +1120,7 @@ pub fn lost_emulator(id: &str) -> Option<Failure> {
         Some(answer) => format!("adb says: {}", answer.stderr.lines().next().unwrap_or("nothing").trim()),
     };
     Some(failure(
-        format!("{id} is hung: the emulator's process runs (pid {pid}) but {adb_said}.{said}"),
+        format!("{id} is hung: the emulator's process runs (pid {pid}) but {adb_said}.{cause}{said}"),
         "emulator_hung",
         Some(&next),
     ))
