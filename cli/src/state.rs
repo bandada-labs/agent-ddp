@@ -60,7 +60,37 @@ pub struct Failure {
 pub type Result<T> = std::result::Result<T, Failure>;
 
 pub fn failure(message: impl Into<String>, code: &str, next: Option<&str>) -> Failure {
-    Failure { message: message.into(), code: code.into(), next: next.map(String::from) }
+    let next = next.map(|next| match called_as() {
+        Some(name) => in_callers_words(next, &name),
+        None => next.to_string(),
+    });
+    Failure { message: message.into(), code: code.into(), next }
+}
+
+/// The name ddp was started as when it is not plain `ddp`: a beta installed beside the release as `ddp-beta`.
+fn called_as() -> Option<String> {
+    // cargo's test binary is ddp-<hash>; the tests expect the steps as the release writes them.
+    if cfg!(test) {
+        return None;
+    }
+    let first = std::env::args_os().next()?;
+    let name = Path::new(&first).file_stem()?.to_str()?;
+    (name != "ddp" && name.starts_with("ddp")).then(|| name.to_string())
+}
+
+/// A next step that names the binary that gave it: with `ddp` on the PATH being another version, `ddp clean` from
+/// `ddp-beta` would run a release that may not know the command.
+fn in_callers_words(next: &str, name: &str) -> String {
+    let mut out = String::with_capacity(next.len());
+    let mut rest = next;
+    while let Some(at) = rest.find("ddp ") {
+        let starts_word = rest[..at].chars().last().is_none_or(|before| before.is_whitespace() || before == '`');
+        out.push_str(&rest[..at]);
+        out.push_str(if starts_word { name } else { "ddp" });
+        rest = &rest[at + "ddp".len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[macro_export]
@@ -424,4 +454,31 @@ pub fn shell_join(words: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_next_step_names_the_binary_that_gave_it() {
+        assert_eq!(
+            in_callers_words("ddp clean, then the same command", "ddp-beta"),
+            "ddp-beta clean, then the same command"
+        );
+        assert_eq!(
+            in_callers_words("pass --app, or ddp connect first", "ddp-beta"),
+            "pass --app, or ddp-beta connect first"
+        );
+        assert_eq!(
+            in_callers_words("run `ddp doctor` and `ddp up`", "ddp-beta"),
+            "run `ddp-beta doctor` and `ddp-beta up`"
+        );
+        // Paths, base names and words that only contain ddp stay as they are.
+        assert_eq!(
+            in_callers_words("look in ~/.ddp leases, keep ddp_base", "ddp-beta"),
+            "look in ~/.ddp leases, keep ddp_base"
+        );
+        assert_eq!(in_callers_words("--min-free 0", "ddp-beta"), "--min-free 0");
+    }
 }
