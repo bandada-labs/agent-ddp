@@ -38,22 +38,22 @@ ddp itself reaches these, from the Mac, for a booted simulator: nothing runs in 
 
 | Hook | Kind | What depends on it | When it fails | Checked on |
 | --- | --- | --- | --- | --- |
-| `windowManager.roots` (`WindowManagerGlobal`) | hidden | popups, menus and dialogs | only the activity window is read | API 29, 33 and 35 emulators |
+| `windowManager.roots` (`WindowManagerGlobal`) | hidden | popups, menus and dialogs | only the activity window is read | API 26, 27, 28, 29, 33 and 35 emulators |
 | `gradientDrawable.stroke` (`GradientDrawable.mStrokePaint`) | hidden | View borders | no border read | API 29, 33 and 35 emulators |
-| `view.touchListener` (`View.mListenerInfo`) | hidden | whether app code decides a touch | every View is unknown | API 29, 33 and 35 emulators |
-| `decorView.window` (`DecorView.mWindow`) | hidden | whether the Activity decides a touch; pixels before API 34 | the window's touches are unknown | API 29, 33 and 35 emulators |
-| `viewGroup.touchPoint` (`isTransformedTouchPointInView`) | hidden | tap, check tappable on Views | every View is unknown | API 29, 33 and 35 emulators |
-| `viewGroup.touchOrder` (`buildTouchDispatchChildList`) | hidden | the order Views are asked | blocked from API 29: drawing order then Z, its documented rule (fallback) | API 29, 33 and 35 emulators (fallback) |
-| `view.canReceivePointerEvents` | hidden | which Views can get a touch | blocked: visible or animating, its own definition (fallback) | API 29, 33 and 35 emulators (fallback) |
-| `compose.hitTest` (`LayoutNode.hitTest`) | internal | tap, check tappable, touch size on Compose | Compose points are unknown | Compose UI 1.7.6 on API 29, 33 and 35 |
-| `compose.zSortedChildren` (`LayoutNode.getZSortedChildren`) | internal | the Compose node walk | no Compose nodes below the root | Compose UI 1.7.6 on API 29, 33 and 35 |
-| `compose.interopLayout` (`AndroidViewHolder.getLayoutNode`) | internal | an AndroidView inside Compose | its View is not reached | Compose UI 1.7.6 on API 29, 33 and 35 |
-| `compose.textColor` (BasicText's color producer) | internal | whether a text's color is known | the text is left out of pixel checks | Compose UI 1.7.6 on API 29, 33 and 35 |
-| `compose.drawCache` (`CacheDrawScope()`, `setCacheParams`, `DrawResult.getBlock`) | internal | what a `drawWithCache` lambda draws | its draws are not read; a cache that needs a graphics layer fails it too | Compose UI 1.7.6 on API 35 |
-| `compose.inspectionTables` (the `inspection_slot_table_set` view tag) | internal | `ddp source` | the element gets no source information | Compose UI 1.7.6 on API 35 |
-| `compose.sourceInformation` (ui-tooling-data `CompositionData.asTree`, the app's own copy) | internal | `ddp source` | the element gets no source information; a missing library says to add `ui-tooling-data` | Compose UI 1.7.6 on API 35 |
-| `compose.tracer` (`ComposerKt.compositionTracer`) | internal | `ddp recompositions`: the app's own tracer (Perfetto's runtime-tracing) is kept, gets every call, and is put back | an app tracer is replaced for the window and the field is reset to none | Compose runtime 1.7.6 on API 35 |
-| `compose.wrappedComposition` (`WrappedComposition.getOriginal`) | internal | `ddp recompositions`: which state invalidated a composable | runs are still counted; causes are not given | Compose UI 1.7.6 on API 35 |
-| `compose.compositionObserver` (`CompositionObserver`, `RecomposeScopeObserver`, experimental) | internal | `ddp recompositions`: which state invalidated a composable | runs are still counted; the answer says the causes were not read. Compose runtime 1.9 replaced this API | Compose runtime 1.7.6 on API 36 (answers) and 1.9.0 (fails, as expected) |
+| `view.touchListener` (`View.mListenerInfo`) | hidden | whether app code decides a touch | every View is unknown | API 26, 27, 28, 29, 33 and 35 emulators |
+| `decorView.window` (`DecorView.mWindow`) | hidden | whether the Activity decides a touch; pixels before API 34 | the window's touches are unknown | API 26, 27, 28, 29, 33 and 35 emulators |
+| `viewGroup.touchPoint` (`isTransformedTouchPointInView`) | hidden | tap, check tappable on Views | every View is unknown | API 26, 27, 28, 29, 33 and 35 emulators |
+| `viewGroup.touchOrder` (`buildTouchDispatchChildList`) | hidden | the order Views are asked | blocked from API 28: drawing order then Z, its documented rule (fallback) | API 26 and 27 emulators (answers), API 28, 29, 33 and 35 (fallback) |
+| `view.canReceivePointerEvents` | hidden | which Views can get a touch | blocked: visible or animating, its own definition (fallback) | API 26, 27, 28, 29, 33 and 35 emulators (fallback) |
+| `compose.hitTest` (`LayoutNode.hitTest`) | internal | tap, check tappable, touch size on Compose | Compose points are unknown | Compose UI 1.7.6 on API 26, 27, 28, 29, 33 and 35 |
+| `compose.zSortedChildren` (`LayoutNode.getZSortedChildren`) | internal | the Compose node walk | no Compose nodes below the root | Compose UI 1.7.6 on API 26, 27, 28, 29, 33 and 35 |
+| `compose.interopLayout` (`AndroidViewHolder.getLayoutNode`) | internal | an AndroidView inside Compose | its View is not reached | Compose UI 1.7.6 on API 26, 27, 28, 29, 33 and 35 |
+| `compose.textColor` (BasicText's color producer) | internal | whether a text's color is known | the text is left out of pixel checks | Compose UI 1.7.6 on API 26, 27, 28, 29, 33 and 35 |
+| `compose.drawCache` (`CacheDrawScope()`, `setCacheParams`, `DrawResult.getBlock`) | internal | what a `drawWithCache` lambda draws | its draws are not read; a cache that needs a graphics layer fails it too | Compose UI 1.7.6 on API 26, 27, 28 and 35 |
+| `compose.inspectionTables` (the `inspection_slot_table_set` view tag) | internal | `ddp source` | the element gets no source information | Compose UI 1.7.6 on API 26, 27, 28 and 35 |
+| `compose.sourceInformation` (ui-tooling-data `CompositionData.asTree`, the app's own copy) | internal | `ddp source` | the element gets no source information; a missing library says to add `ui-tooling-data` | Compose UI 1.7.6 on API 26, 27, 28 and 35 |
+| `compose.tracer` (`ComposerKt.compositionTracer`) | internal | `ddp recompositions`: the app's own tracer (Perfetto's runtime-tracing) is kept, gets every call, and is put back | an app tracer is replaced for the window and the field is reset to none | Compose runtime 1.7.6 on API 26, 27, 28 and 35 |
+| `compose.wrappedComposition` (`WrappedComposition.getOriginal`) | internal | `ddp recompositions`: which state invalidated a composable | runs are still counted; causes are not given | Compose UI 1.7.6 on API 26, 27, 28 and 35 |
+| `compose.compositionObserver` (`CompositionObserver`, `RecomposeScopeObserver`, experimental) | internal | `ddp recompositions`: which state invalidated a composable | runs are still counted; the answer says the causes were not read. Compose runtime 1.9 replaced this API | Compose runtime 1.7.6 on API 26, 27, 28 and 36 (answers) and 1.9.0 (fails, as expected) |
 
 Not hooks: `drawHierarchy`, `PixelCopy`, `CADisplayLink`, Choreographer, `UIView.hitTest`, `onInterceptTouchEvent` and Compose `PointerInputModifierNode` are public API.

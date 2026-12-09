@@ -405,7 +405,7 @@ private object Dispatch {
 
     /**
      * The children in the order dispatch asks them, bottom first (it asks them from the end). Null: unknown.
-     * `buildTouchDispatchChildList` is blocked from API 29 (max-target-o); without it, its documented rule: drawing
+     * `buildTouchDispatchChildList` is blocked from API 28 (dark greylist, then max-target-o); without it, its documented rule: drawing
      * order (custom when the group enables it), then by Z, stable.
      */
     fun touchOrder(group: ViewGroup): List<View>? = runCatching {
