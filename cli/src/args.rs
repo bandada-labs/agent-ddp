@@ -433,7 +433,7 @@ pub fn parser() -> Command {
             .arg(opt("runner", "the instrumentation, package/runner, when the app has more than one").id("name"))
             .arg(Arg::new("env").long("env").num_args(1).action(ArgAction::Append).value_name("KEY=VALUE")
                 .help("an argument for the tests (am instrument -e KEY VALUE); repeat for more; notClass=A#method,B leaves tests out"))
-            .arg(opt("stall", "stop the run when no test starts or finishes for this long (5m); default: wait for it"))
+            .arg(opt("stall", "stop the run when no test starts or finishes for this long (5m), or for 3 times what the running test took when it last ran when that is longer; default: wait for it"))
             .arg(opt("restarts", "how often an emulator `ddp up` made is started again when it dies or freezes in the run, which then goes on with the tests that are left (3; 0: stop there); needs --install")
                 .value_parser(clap::value_parser!(usize)))
             .arg(flag("no-focus-check", "do not check first that an app's window can take the focus on the device"))

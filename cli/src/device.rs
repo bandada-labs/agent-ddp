@@ -727,15 +727,39 @@ const SILENCE_BEFORE_ASKING: Duration = Duration::from_secs(10);
 /// The window the app's drawn frames are counted over when a run stalled.
 const STALL_FRAME_WINDOW: Duration = Duration::from_secs(2);
 
+/// How many times its last run a test may stay silent past `--stall`.
+const SLOW_TEST_FACTOR: u32 = 3;
+
+/// When a silent run is stopped: after `--stall`, or after three times what the running test took when it last ran
+/// when that is longer. A host short on memory makes a test slow, not stuck: on 2026-12-06 a test that took 66 s was
+/// stopped at 120 s while it drew 11 frames in 2 s. A test with no known time gets `--stall` alone.
+struct StallBar<'a> {
+    stall: Duration,
+    last_times: &'a std::collections::HashMap<String, f64>,
+}
+
+impl StallBar<'_> {
+    /// The bar for the test now running, and that test's last time when it is what raised the bar.
+    fn for_test(&self, running: Option<&str>) -> (Duration, Option<(String, f64)>) {
+        let last = running.and_then(|test| Some((test.to_string(), *self.last_times.get(test)?)));
+        match last {
+            Some((test, seconds)) if seconds * f64::from(SLOW_TEST_FACTOR) > self.stall.as_secs_f64() => {
+                (Duration::from_secs_f64(seconds * f64::from(SLOW_TEST_FACTOR)), Some((test, seconds)))
+            }
+            _ => (self.stall, None),
+        }
+    }
+}
+
 /// Runs `am instrument` and reads what it prints as it comes. A long run that goes silent is not waited on forever
 /// when its device is gone: the emulator died or hangs, or adb lost the device. With `stall`, a run with no test
-/// line for that long is stopped too, with what the app drew meanwhile.
+/// line for that long (or longer for a test that was slow before) is stopped too, with what the app drew meanwhile.
 fn instrument(
     adb_program: &str,
     words: &[&str],
     device: &str,
     app: &str,
-    stall: Option<Duration>,
+    stall: Option<&StallBar>,
 ) -> Result<Instrumented> {
     use std::io::BufRead;
     use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -762,9 +786,16 @@ fn instrument(
     let mut first_line = None;
     let mut last_line = Instant::now();
     let mut ask_after = SILENCE_BEFORE_ASKING;
+    let mut runner_lines = RunnerLines::default();
+    let mut running: Option<String> = None;
     let stopped = loop {
         match lines.recv_timeout(Duration::from_millis(500)) {
             Ok(line) => {
+                match runner_lines.read(&line) {
+                    Some(TestLine::Started(test)) => running = Some(test),
+                    Some(TestLine::Ended(_)) => running = None,
+                    None => {}
+                }
                 first_line.get_or_insert_with(|| started.elapsed());
                 line_times.push(started.elapsed().as_secs_f64());
                 output.push_str(&line);
@@ -781,8 +812,10 @@ fn instrument(
                         break Some(gone);
                     }
                 }
-                if let Some(stall) = stall.filter(|stall| silent >= *stall) {
-                    break Some(stalled(adb_program, device, app, stall));
+                if let Some((bar, slow_before)) =
+                    stall.map(|stall| stall.for_test(running.as_deref())).filter(|(bar, _)| silent >= *bar)
+                {
+                    break Some(stalled(adb_program, device, app, bar, slow_before));
                 }
             }
         }
@@ -823,7 +856,7 @@ fn device_gone(adb_program: &str, device: &str) -> Option<String> {
 
 /// A run stopped for `--stall`: how long it was silent and how many frames the app drew meanwhile, as the platform
 /// counts them (`dumpsys gfxinfo`). The app is stopped so the device is free again.
-fn stalled(adb_program: &str, device: &str, app: &str, stall: Duration) -> String {
+fn stalled(adb_program: &str, device: &str, app: &str, bar: Duration, slow_before: Option<(String, f64)>) -> String {
     let frames = || -> Option<u64> {
         let dump = capture(adb_program, &["-s", device, "shell", "dumpsys", "gfxinfo", app]).stdout;
         dump.lines().find_map(|line| line.trim().strip_prefix("Total frames rendered: ")?.trim().parse().ok())
@@ -841,7 +874,10 @@ fn stalled(adb_program: &str, device: &str, app: &str, stall: Duration) -> Strin
         _ => String::new(),
     };
     capture(adb_program, &["-s", device, "shell", "am", "force-stop", app]);
-    format!("no test started or finished for {}s{drew}; the run was stopped (--stall)", stall.as_secs())
+    let raised = slow_before.map_or(String::new(), |(test, seconds)| {
+        format!(" ({test} took {}s when it last ran, the bar is {SLOW_TEST_FACTOR} times that)", py::float(seconds))
+    });
+    format!("no test started or finished for {}s{raised}{drew}; the run was stopped (--stall)", bar.as_secs())
 }
 
 /// How often `ddp test` starts a lost emulator again before it stops there.
@@ -874,7 +910,7 @@ struct TestPlan<'a> {
     app: &'a str,
     /// The `--env` pairs, as `am instrument` words. A continued run passes these and names its tests itself.
     environment: &'a [String],
-    stall: Option<Duration>,
+    stall: Option<StallBar<'a>>,
     /// The APKs a fresh emulator needs before it can go on with the run.
     installs: &'a [String],
     restarts: usize,
@@ -1111,7 +1147,7 @@ fn run_part(
         }
         command.push(runner);
         let Instrumented { output, stopped: stopped_from_outside, first_line, line_times } =
-            instrument(adb_program, &command, device, plan.app, plan.stall)?;
+            instrument(adb_program, &command, device, plan.app, plan.stall.as_ref())?;
         done.runner_start = done.runner_start.or(first_line.map(|waited| py::round_f(waited.as_secs_f64(), 1)));
         done.times.extend(test_seconds(&output, &line_times));
         let run = instrumentation_run(&output);
@@ -1202,7 +1238,7 @@ fn rerun_failed(adb_program: &str, device: &str, runner: &str, plan: &TestPlan, 
     let mut command: Vec<&str> = vec!["-s", device, "shell", "am", "instrument", "-w", "-r"];
     command.extend(plan.environment.iter().map(String::as_str));
     command.extend(["-e", "testFile", TEST_FILE, runner]);
-    let again = instrumentation_run(&instrument(adb_program, &command, device, plan.app, plan.stall)?.output);
+    let again = instrumentation_run(&instrument(adb_program, &command, device, plan.app, plan.stall.as_ref())?.output);
     let (flaky, still_failed) =
         std::mem::take(&mut total.failed).into_iter().partition(|(test, _)| again.passed_tests.contains(test));
     total.failed = still_failed;
@@ -1237,24 +1273,50 @@ fn continue_with_the_rest(adb_program: &str, device: &str, runner: &str, part: &
 /// seconds of each output line).
 fn test_seconds(output: &str, at: &[f64]) -> Vec<(String, f64)> {
     let mut times = Vec::new();
-    let (mut class, mut name) = (String::new(), String::new());
+    let mut lines = RunnerLines::default();
     let mut began: Option<(String, f64)> = None;
     for (line, seconds) in output.lines().zip(at) {
-        let line = line.trim_end_matches('\r');
-        if let Some(value) = line.strip_prefix("INSTRUMENTATION_STATUS: class=") {
-            class = value.to_string();
-        } else if let Some(value) = line.strip_prefix("INSTRUMENTATION_STATUS: test=") {
-            name = value.to_string();
-        } else if let Some(code) = line.strip_prefix("INSTRUMENTATION_STATUS_CODE: ") {
-            let test = format!("{class}#{name}");
-            if code.trim() == "1" {
-                began = Some((test, *seconds));
-            } else if let Some((started, from)) = began.take().filter(|(started, _)| *started == test) {
-                times.push((started, py::round_f(seconds - from, 2)));
+        match lines.read(line) {
+            Some(TestLine::Started(test)) => began = Some((test, *seconds)),
+            Some(TestLine::Ended(test)) => {
+                if let Some((started, from)) = began.take().filter(|(started, _)| *started == test) {
+                    times.push((started, py::round_f(seconds - from, 2)));
+                }
             }
+            None => {}
         }
     }
     times
+}
+
+/// A test the runner said started or ended, as `Class#method`.
+#[derive(Debug, PartialEq)]
+enum TestLine {
+    Started(String),
+    Ended(String),
+}
+
+/// Reads `am instrument -r` one line at a time: a test's class and name come on lines of their own before its
+/// status code.
+#[derive(Default)]
+struct RunnerLines {
+    class: String,
+    name: String,
+}
+
+impl RunnerLines {
+    fn read(&mut self, line: &str) -> Option<TestLine> {
+        let line = line.trim_end_matches('\r');
+        if let Some(value) = line.strip_prefix("INSTRUMENTATION_STATUS: class=") {
+            self.class = value.to_string();
+        } else if let Some(value) = line.strip_prefix("INSTRUMENTATION_STATUS: test=") {
+            self.name = value.to_string();
+        } else if let Some(code) = line.strip_prefix("INSTRUMENTATION_STATUS_CODE: ") {
+            let test = format!("{}#{}", self.class, self.name);
+            return Some(if code.trim() == "1" { TestLine::Started(test) } else { TestLine::Ended(test) });
+        }
+        None
+    }
 }
 
 /// Where ddp keeps how long each of an app's tests took when it last ran: in the home folder, so every folder (a
@@ -1437,11 +1499,12 @@ pub fn test(args: &mut Args) -> Result<i32> {
     let runners: Vec<String> =
         devices.iter().map(|device| instrumentation_of(device, &app, args.name.as_ref())).collect::<Result<_>>()?;
     let (filter, environment) = instrumentation_arguments(args)?;
+    let last_times = known_test_times(&app);
     let stall = args.stall.as_deref().map(state::parse_ms).transpose()?.map(|ms| Duration::from_millis(ms as u64));
     let plan = TestPlan {
         app: &app,
         environment: &environment,
-        stall,
+        stall: stall.map(|stall| StallBar { stall, last_times: &last_times }),
         installs: &args.installs,
         restarts: args.restarts.unwrap_or(DEFAULT_RESTARTS),
         check_focus: !args.no_focus_check,
@@ -1475,7 +1538,7 @@ pub fn test(args: &mut Args) -> Result<i32> {
             );
         };
         listing = Some(py::round_f(started.elapsed().as_secs_f64(), 1));
-        let parts = split_by_time(&tests, &known_test_times(&app), shards);
+        let parts = split_by_time(&tests, &last_times, shards);
         std::thread::scope(|scope| {
             let running: Vec<_> = devices
                 .iter()
@@ -2647,6 +2710,42 @@ mod tests {
         let at = [0.5, 0.5, 0.6, 2.0, 2.0, 2.1, 2.2, 2.2, 2.3];
         // `two` never got its verdict: no time for it.
         assert_eq!(test_seconds(output, &at), vec![("a.B#one".to_string(), 1.5)]);
+    }
+
+    #[test]
+    fn a_test_that_was_slow_before_gets_three_times_its_last_run_past_the_stall() {
+        // A recorded night: --stall 120 s stopped a test that took 65.8 s when it last ran, while it still drew.
+        let last_times = std::collections::HashMap::from([
+            ("a.Golden#everyScreenRenders".to_string(), 65.8),
+            ("a.Golden#quick".to_string(), 2.0),
+        ]);
+        let bar = StallBar { stall: Duration::from_secs(120), last_times: &last_times };
+        let (raised, why) = bar.for_test(Some("a.Golden#everyScreenRenders"));
+        assert_eq!(raised, Duration::from_secs_f64(65.8 * 3.0));
+        assert_eq!(why, Some(("a.Golden#everyScreenRenders".to_string(), 65.8)));
+        // A quick test, a test with no time yet and the gap between two tests keep --stall: never a lower bar.
+        for running in [Some("a.Golden#quick"), Some("a.Other#new"), None] {
+            assert_eq!(bar.for_test(running), (Duration::from_secs(120), None));
+        }
+    }
+
+    #[test]
+    fn the_runner_lines_say_which_test_is_running() {
+        let mut lines = RunnerLines::default();
+        let read: Vec<Option<TestLine>> = [
+            "INSTRUMENTATION_STATUS: class=a.B\r",
+            "INSTRUMENTATION_STATUS: test=one",
+            "INSTRUMENTATION_STATUS_CODE: 1",
+            "INSTRUMENTATION_STATUS: stream=.",
+            "INSTRUMENTATION_STATUS_CODE: -2",
+        ]
+        .iter()
+        .map(|line| lines.read(line))
+        .collect();
+        assert_eq!(
+            read,
+            vec![None, None, Some(TestLine::Started("a.B#one".into())), None, Some(TestLine::Ended("a.B#one".into()))]
+        );
     }
 
     #[test]
