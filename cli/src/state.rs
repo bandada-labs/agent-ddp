@@ -73,9 +73,16 @@ fn called_as() -> Option<String> {
     if cfg!(test) {
         return None;
     }
-    let first = std::env::args_os().next()?;
-    let name = Path::new(&first).file_stem()?.to_str()?;
-    (name != "ddp" && name.starts_with("ddp")).then(|| name.to_string())
+    name_to_offer(&std::env::args_os().next()?)
+}
+
+/// Only a bare name is one a caller typed and can type again. A path is a launcher's choice: the npm package runs
+/// `.../bin/ddp-linux-x64`, which nobody calls by that name.
+fn name_to_offer(first: &std::ffi::OsStr) -> Option<String> {
+    let typed = first.to_str()?;
+    let bare = !typed.contains(std::path::MAIN_SEPARATOR) && !typed.contains('/');
+    let name = typed.strip_suffix(".exe").unwrap_or(typed);
+    (bare && name != "ddp" && name.starts_with("ddp")).then(|| name.to_string())
 }
 
 /// A next step that names the binary that gave it: with `ddp` on the PATH being another version, `ddp clean` from
@@ -480,5 +487,15 @@ mod tests {
             "look in ~/.ddp leases, keep ddp_base"
         );
         assert_eq!(in_callers_words("--min-free 0", "ddp-beta"), "--min-free 0");
+    }
+
+    #[test]
+    fn only_a_name_typed_bare_is_offered() {
+        assert_eq!(name_to_offer("ddp-beta".as_ref()), Some("ddp-beta".to_string()));
+        assert_eq!(name_to_offer("ddp".as_ref()), None);
+        assert_eq!(name_to_offer("/usr/lib/node_modules/agent-ddp/bin/ddp-linux-x64".as_ref()), None);
+        assert_eq!(name_to_offer("/home/me/.local/bin/ddp-beta".as_ref()), None);
+        assert_eq!(name_to_offer("python3".as_ref()), None);
+        assert_eq!(name_to_offer("ddp.exe".as_ref()), None);
     }
 }
