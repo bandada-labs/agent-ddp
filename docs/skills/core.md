@@ -62,7 +62,7 @@ ddp inspect                      # waits for a person to tap the phone, then say
 ddp highlight @e3                # a box over the element on the phone, for a person watching
 ddp back                         # Android Back key, iOS edge swipe
 ddp background --for 2s          # leave the app and come back
-ddp set location 40.4,-3.7       # also appearance, text-size, reduce-motion, locale, orientation (Android)
+ddp set location 40.4,-3.7       # also appearance, text-size, reduce-motion, locale, orientation, fold (Android)
 ddp biometric enroll             # iOS, once (Android: enroll a finger in the emulator's Settings)
 ddp biometric fail               # a face or finger that does not match; `match` for a good one. Check what the app shows next
 ddp push payload.json            # iOS, as APNs would (needs notification permission)

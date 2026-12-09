@@ -6,6 +6,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Added
 
+- `ddp set fold closed|half|open|<degrees>` turns the hinge of an Android foldable emulator and says the posture the system took (CLOSED, HALF_OPENED, OPENED, from `dumpsys device_state`). Closing brings up Android's keyguard ("swipe up to continue"); the line says so and gives the step that dismisses it. A device without a hinge is refused (`no_hinge`), and so is the simulator.
 - A Claude Code plugin in the repository (`.claude-plugin/`): it carries the `ddp` skill, which points the agent at the guides of the installed CLI. No MCP server in it; the CLI is cheaper in tokens where the agent can run commands.
 - An emulator that died or froze after its log said a thread hung says how this host stands on memory (available, swap, stall time).
 - Android library: `AgentDdpNetwork.wrap(connection)` lists an app's `HttpURLConnection` requests in `ddp net list`, `net get` and `net watch`, redacted like the OkHttp ones. The app's reads and writes pass through unchanged. The response body shows once the app has read it. These requests are not paused, so `net mock` and `net fail` do not reach them.

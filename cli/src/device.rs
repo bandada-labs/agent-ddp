@@ -1828,6 +1828,11 @@ pub fn settings(args: &mut Args) -> Result<i32> {
                 "not_supported",
                 "rotate with Simulator.app (Device > Rotate), or test landscape on Android"
             ),
+            "fold" => fail!(
+                "ddp has no fold for the simulator yet",
+                "not_supported",
+                "test the poses on an Android foldable emulator: ddp up --base <a foldable AVD>"
+            ),
             "reduce-motion" => vec![base(&[
                 "spawn",
                 &device,
@@ -1887,6 +1892,32 @@ pub fn settings(args: &mut Args) -> Result<i32> {
                     .map(|s| s.to_string())
                     .collect()]
             }
+            // The emulator's hinge sensor, as the hardware reports it: the system picks the posture from the angle.
+            "fold" => {
+                let degrees = match value.as_str() {
+                    "closed" => "0",
+                    "half" => "90",
+                    "open" => "180",
+                    other if other.parse::<u32>().is_ok_and(|degrees| degrees <= 180) => other,
+                    _ => fail!(
+                        format!("fold is closed, half, open or the hinge angle 0-180, not '{value}'"),
+                        "bad_value",
+                        "ddp set fold half"
+                    ),
+                };
+                let sensors = capture(&adb, &["-s", &device, "emu", "sensor", "status"]);
+                if !sensors.stdout.contains("hinge-angle0: enabled") {
+                    fail!(
+                        format!("{device} has no hinge the emulator console can turn"),
+                        "no_hinge",
+                        "avdmanager create avd -n fold36 -k <system image> -d pixel_9_pro_fold, then ddp up --base fold36"
+                    );
+                }
+                vec![[adb.as_str(), "-s", &device, "emu", "sensor", "set", "hinge-angle0", degrees]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()]
+            }
             "orientation" => {
                 let rotation = match value.as_str() {
                     "portrait" => "0",
@@ -1905,6 +1936,7 @@ pub fn settings(args: &mut Args) -> Result<i32> {
             _ => vec![base(&["cmd", "locale", "set-app-locales", app.as_deref().unwrap_or(""), "--locales", &value])],
         }
     };
+    let posture_before = if what == "fold" { committed_posture(&device) } else { None };
     for command in &commands {
         let parts: Vec<&str> = command.iter().map(String::as_str).collect();
         let result = capture(parts[0], &parts[1..]);
@@ -1916,18 +1948,58 @@ pub fn settings(args: &mut Args) -> Result<i32> {
         }
     }
     let relaunch = what == "locale" || (what == "reduce-motion" && platform == "ios");
-    let settled = if what == "orientation" { settle_after_rotation(args) } else { "" };
+    let posture = if what == "fold" { posture_after(&device, posture_before) } else { String::new() };
+    let mut settled = if what == "orientation" || what == "fold" { settle_screen(args) } else { "" };
+    // Closing brings the keyguard up a moment after the posture, so this looks once the screen holds still. A screen
+    // that holds still behind the keyguard says nothing about the app, so the keyguard line replaces it.
+    let folded = if what == "fold" && keyguard_up(&device) {
+        settled = "";
+        format!(
+            "{posture}; the keyguard is up (Android asks to swipe up to continue), \
+             next: adb -s {device} shell wm dismiss-keyguard"
+        )
+    } else {
+        posture
+    };
     say!(
-        "{what} {value} on {platform} {device}{}{settled}",
+        "{what} {value} on {platform} {device}{}{folded}{settled}",
         if relaunch { "; relaunch the app to see it" } else { "" }
     );
     Ok(0)
 }
 
-/// Android takes the new rotation at once and turns the screen in the next second or so. A touch in that time is
+/// The posture the system committed to (CLOSED, HALF_OPENED, OPENED...), from dumpsys device_state.
+fn committed_posture(device: &str) -> Option<String> {
+    let adb = adb_path().ok()?;
+    let shown = capture(&adb, &["-s", device, "shell", "dumpsys", "device_state"]).stdout;
+    let line = shown.lines().find(|line| line.contains("mCommittedState="))?;
+    let name = line.split("name='").nth(1)?.split('\'').next()?;
+    Some(name.to_string())
+}
+
+/// The posture the system committed to for the new hinge angle. It takes the angle from the sensor a moment later, so
+/// this looks for up to 2 s for the posture to move.
+fn posture_after(device: &str, before: Option<String>) -> String {
+    let ends = Instant::now() + Duration::from_secs(2);
+    let mut posture = committed_posture(device);
+    while posture == before && Instant::now() < ends {
+        std::thread::sleep(Duration::from_millis(100));
+        posture = committed_posture(device);
+    }
+    posture.map(|posture| format!("; the device is {posture}")).unwrap_or_default()
+}
+
+fn keyguard_up(device: &str) -> bool {
+    let Ok(adb) = adb_path() else {
+        return false;
+    };
+    capture(&adb, &["-s", device, "shell", "dumpsys", "window"]).stdout.contains("isKeyguardShowing=true")
+}
+
+/// Android takes the new rotation (or fold) at once and turns the screen in the next second or so. A touch in that time is
 /// dropped while tap still exits 0 (mb-9gi9b), so `set orientation` comes back once the screen holds still for 300 ms.
 /// Only when there is a screen to look at: the library's session, or the app without it (--device).
-fn settle_after_rotation(args: &Args) -> &'static str {
+fn settle_screen(args: &Args) -> &'static str {
     let mut settle = Args {
         by: None,
         value: None,

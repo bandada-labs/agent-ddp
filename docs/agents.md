@@ -62,7 +62,7 @@ ddp wait id <id> | text <label> [--gone] | --settled 300ms [--ignore <el>] [--ti
 ddp logs [--grep <text>] [--level debug|info|warn|error]   app log lines during the last take, at their time in it; --level: that level or a more severe one
 ddp logs --follow [--for 10s] [--grep <text>] [--level <level>] [--source]   the last 100 lines, then each new one; --source: subsystem and library (iOS)
 ddp logs --since-launch [--grep <text>] [--level <level>] [--limit 50]   the app process's lines since it started, newest last, at their time of day
-ddp set appearance dark | text-size large | reduce-motion on | locale es-ES | location 4.71,-74.07 | orientation landscape
+ddp set appearance dark | text-size large | reduce-motion on | locale es-ES | location 4.71,-74.07 | orientation landscape | fold half
 ddp biometric enroll | match | fail                Face ID on the simulator, a fingerprint on the emulator
 ddp push <payload.json>                            iOS: a push as APNs would deliver it
 ddp job <id>                                       Android: run one of the app's scheduled jobs now
@@ -334,7 +334,7 @@ Every refused `up` adds one line to `~/.ddp/up-refused.log`: the UTC time, the o
 
 ### device actions
 
-`set location LAT,LON` moves the device: `simctl location` on iOS, the emulator console's `geo fix` on Android (an emulator only). `set orientation portrait|landscape` turns Android's auto-rotate off, sets the rotation and comes back once the screen holds still for 300 ms (up to 3 s), since a touch while the screen turns is dropped; the simulator has no public way to rotate from the host, so ddp refuses there. For a time zone on iOS, launch with `ddp launch --env TZ=America/Bogota`.
+`set location LAT,LON` moves the device: `simctl location` on iOS, the emulator console's `geo fix` on Android (an emulator only). `set orientation portrait|landscape` turns Android's auto-rotate off, sets the rotation and comes back once the screen holds still for 300 ms (up to 3 s), since a touch while the screen turns is dropped; `set fold closed|half|open|<degrees>` turns the hinge of an Android foldable emulator (`no_hinge` on other devices) and says the posture the system committed to (CLOSED, HALF_OPENED, OPENED); closing brings Android's keyguard up ("swipe up to continue"), and the line gives the step that dismisses it; the simulator has no public way to rotate from the host, so ddp refuses there. For a time zone on iOS, launch with `ddp launch --env TZ=America/Bogota`.
 
 `biometric enroll|match|fail` does what the simulator's and emulator's own menus do: Face ID enrollment and a matching or failing face on iOS, a finger touch on the emulator (`match` touches finger 1, the one enrolled first in Settings; `fail` touches one not enrolled). Android enrolls only through Settings. Neither platform confirms, so ddp says it sent it: check what the app shows next.
 

@@ -392,11 +392,12 @@ pub fn parser() -> Command {
             .arg(opt("name", "at: keep the take under a name"))
             .arg(many("ignore", "list: elements to leave out (the ones that change in most frames already are)"))
             .arg(opt("dir", "read history files from this folder instead of the device"))))
-        .subcommand(device_options(sub("set", "device settings: appearance, text size, reduce motion, locale, location, orientation")
-            .arg(choices("what", &["appearance", "text-size", "reduce-motion", "locale", "location", "orientation"]).required(true))
+        .subcommand(device_options(sub("set", "device settings: appearance, text size, reduce motion, locale, location, orientation, fold")
+            .arg(choices("what", &["appearance", "text-size", "reduce-motion", "locale", "location", "orientation", "fold"]).required(true))
             .arg(positional("value", "appearance dark|light; text-size (both: default, largest; iOS: large, extra-large, \
                                       accessibility-large...; Android: small|large or a factor); reduce-motion on|off; locale es-ES; \
-                                      location LAT,LON; orientation portrait|landscape (Android)")
+                                      location LAT,LON; orientation portrait|landscape (Android); \
+                                      fold closed|half|open or the hinge angle 0-180 (Android emulator with a hinge)")
                 .required(true))))
         .subcommand(device_options(sub("profile", "where the app spends its time, from the platform's sampler (sample, simpleperf)")
             .arg(opt("for", "how long to sample (default 3s)").id("duration"))))
