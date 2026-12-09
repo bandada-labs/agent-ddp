@@ -297,8 +297,18 @@ pub fn down(args: &mut Args) -> Result<i32> {
             // Read-only: the emulator saves nothing back to the base AVD.
             capture_within(&adb_path()?, &["-s", &id, "emu", "kill"], ADB_PATIENCE);
             crate::lease::drop_lease(&id);
-            if end_emulator_process(device) {
-                say!("down android {id}: it did not stop when asked, so its process was ended");
+            let forced = end_emulator_process(device);
+            let held = if released_by_adb(&id)? {
+                ""
+            } else {
+                "; adb still lists it, so ddp up on its port refuses until adb lets it go"
+            };
+            if forced {
+                say!("down android {id}: it did not stop when asked, so its process was ended{held}");
+                continue;
+            }
+            if !held.is_empty() {
+                say!("down android {id}{held}");
                 continue;
             }
         }
@@ -1040,6 +1050,25 @@ fn make_android_base(name: &str) -> Result<()> {
     // The emulator writes the snapshot while it exits.
     wait_until_port_is_free(port);
     Ok(())
+}
+
+/// Waits until adb drops a stopped emulator and its ports bind, so an `up` on the same port right after works: the
+/// process ends first, adb lists the serial as offline for a few seconds more. False when that took over 10 s.
+fn released_by_adb(serial: &str) -> Result<bool> {
+    let Some(port) = serial.strip_prefix("emulator-").and_then(|port| port.parse::<u16>().ok()) else {
+        return Ok(true);
+    };
+    let adb = adb_path()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if port_is_free(&capture(&adb, &["devices"]).stdout, port) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Waits until an emulator told to stop has let go of its console port.

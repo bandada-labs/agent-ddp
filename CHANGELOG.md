@@ -27,6 +27,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Fixed
 
+- `ddp down` on Android waits until adb drops the emulator (up to 10 s). adb listed it as offline for a few seconds after the process ended, and a `ddp up` on the same port right after failed with `port_taken`.
 - `ddp set orientation` on Android comes back once the screen has turned and holds still for 300 ms (up to 3 s), when there is a session or `--device` to look at. It came back right away, `wait text` found the element at its new place while the screen still turned, and a tap then was dropped and exited 0.
 - `ddp wait` ends by its `--timeout`, counted from the command's start. On an app that sent no frames (a blocked main thread), it ran past the timeout by the connect time plus half a second, so a caller with the same timeout stopped ddp before its answer.
 - `ddp open <link>` on Android passes the whole link to the app. adb hands the command to the device's shell as one line, so a link with `&` was cut there and the rest ran as a second command.
