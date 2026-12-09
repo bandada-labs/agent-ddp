@@ -18,6 +18,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 - Every refused `ddp up` adds a dated line to `~/.ddp/up-refused.log` with its code and reason.
 - `ddp up` on Linux also starts nothing while the host is stalled on memory: every task waited on memory 20% or more of the last minute (`/proc/pressure/memory`, code `low_memory`). `--min-free 0` turns off both bars.
 - `ddp up --clean` ends the idle Gradle daemons when memory is short and looks again, before it refuses. A restart keeps it.
+- `ddp test --on` keeps the shortest classes, about a tenth of the time, in a queue that the device done first takes from, so the devices end closer together when one runs slower than last time. `--json` gives each device's `from_tail`.
 - `ddp test --stall` gives a test 3 times what it took when it last ran, when that is longer than the stall time, so a test that is slow on a busy host is not stopped while it still draws.
 - The next step of an error names the binary that gave it, so a beta installed as `ddp-beta` says `ddp-beta clean`, not the `ddp` of another version on the PATH.
 

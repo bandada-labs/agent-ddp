@@ -895,6 +895,8 @@ struct DeviceRun {
     restarts: Vec<Restart>,
     /// How long each test took on this device.
     times: Vec<(String, f64)>,
+    /// The chunks this device took from the queue of a split run.
+    from_tail: usize,
 }
 
 /// An emulator that was lost in the run and started again.
@@ -1071,7 +1073,13 @@ fn can_start_again(device: &str, plan: &TestPlan, restarts: &[Restart]) -> bool 
 }
 
 /// Runs the instrumentation on one device: what was asked, or the tests named for it.
-fn run_tests_on(device: &str, runner: &str, part: &Part, plan: &TestPlan) -> Result<DeviceRun> {
+fn run_tests_on(
+    device: &str,
+    runner: &str,
+    part: &Part,
+    tail: Option<&TailQueue>,
+    plan: &TestPlan,
+) -> Result<DeviceRun> {
     let adb_program = adb_path()?;
     let started = Instant::now();
     let since = |moment: Instant| py::round_f(moment.elapsed().as_secs_f64(), 1);
@@ -1083,9 +1091,11 @@ fn run_tests_on(device: &str, runner: &str, part: &Part, plan: &TestPlan) -> Res
         focus: None,
         restarts: Vec::new(),
         times: Vec::new(),
+        from_tail: 0,
     };
-    // A device whose share of the split is empty has nothing to be ready for.
-    if matches!(part, Part::Named(tests) if tests.is_empty()) {
+    // A device whose share of the split is empty, with nothing in the queue, has nothing to be ready for.
+    let empty_share = matches!(part, Part::Named(tests) if tests.is_empty());
+    if empty_share && tail.is_none_or(TailQueue::is_empty) {
         return Ok(done);
     }
     if plan.check_focus {
@@ -1099,7 +1109,17 @@ fn run_tests_on(device: &str, runner: &str, part: &Part, plan: &TestPlan) -> Res
         }
         done.focus = Some(since(started));
     }
-    run_part(&adb_program, device, runner, part, plan, &mut done)?;
+    if !empty_share {
+        run_part(&adb_program, device, runner, part, plan, &mut done)?;
+    }
+    // A device that stopped (lost for good, or a test file it could not write) leaves the queue to the others.
+    while let Some(chunk) = tail.filter(|_| done.run.stopped.is_none()).map(TailQueue::take) {
+        if chunk.is_empty() {
+            break;
+        }
+        done.from_tail += 1;
+        run_part(&adb_program, device, runner, &Part::Named(&chunk), plan, &mut done)?;
+    }
     if plan.rerun_failed && done.run.stopped.is_none() {
         rerun_failed(&adb_program, device, runner, plan, &mut done.run)?;
     }
@@ -1347,10 +1367,34 @@ fn save_test_times(app: &str, times: impl Iterator<Item = (String, f64)>) {
     }
 }
 
+/// The share of a split run's time kept back from the first split, for whichever device is free first.
+const TAIL_SHARE: f64 = 0.10;
+
 /// The tests split over `devices` by how long each took when it last ran, whole classes each (a class's setup runs
-/// once), the longest class first onto the device with the least time so far: one runner start per device, and the
-/// devices end close together. A test with no time yet counts as the mean of those with one, or 1 s when none has.
-fn split_by_time(tests: &[String], known: &std::collections::HashMap<String, f64>, devices: usize) -> Vec<Vec<String>> {
+/// once), the longest class first onto the device with the least time so far. A test with no time yet counts as the
+/// mean of those with one, or 1 s when none has. The shortest classes, about a tenth of the time, are kept back in a
+/// queue. The kept times are
+/// last night's: on a busy host the devices of one run ended 50-60 s apart, the slow one not always the same. A device
+/// that is done takes from the queue, so the other one does not run alone at the end.
+fn split_with_tail(
+    tests: &[String],
+    known: &std::collections::HashMap<String, f64>,
+    devices: usize,
+) -> (Vec<Vec<String>>, TailQueue) {
+    let mut weighed = weigh_classes(tests, known);
+    let kept_back = weighed.iter().map(|(seconds, _)| seconds).sum::<f64>() * TAIL_SHARE;
+    let mut tail = std::collections::VecDeque::new();
+    let mut tail_seconds = 0.0;
+    while let Some(class) = weighed.pop_if(|(seconds, _)| tail_seconds + *seconds <= kept_back) {
+        tail_seconds += class.0;
+        tail.push_front(class);
+    }
+    (deal(weighed, devices), TailQueue { classes: std::sync::Mutex::new(tail), devices })
+}
+
+/// Each class with what its tests weigh in seconds, the heaviest first. Stable: classes that weigh the same keep the
+/// order the runner listed them in.
+fn weigh_classes(tests: &[String], known: &std::collections::HashMap<String, f64>) -> Vec<(f64, Vec<String>)> {
     let mut classes: Vec<Vec<String>> = Vec::new();
     let mut class_at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for test in tests {
@@ -1367,8 +1411,12 @@ fn split_by_time(tests: &[String], known: &std::collections::HashMap<String, f64
         .into_iter()
         .map(|class| (class.iter().map(|test| known.get(test).copied().unwrap_or(mean)).sum(), class))
         .collect();
-    // Stable: classes that weigh the same keep the order the runner listed them in.
     weighed.sort_by(|a, b| b.0.total_cmp(&a.0));
+    weighed
+}
+
+/// Weighed classes dealt out, each onto the device with the least time so far.
+fn deal(weighed: Vec<(f64, Vec<String>)>, devices: usize) -> Vec<Vec<String>> {
     let mut parts: Vec<(f64, Vec<String>)> = vec![(0.0, Vec::new()); devices];
     for (seconds, class) in weighed {
         if let Some(lightest) = parts.iter_mut().min_by(|a, b| a.0.total_cmp(&b.0)) {
@@ -1377,6 +1425,38 @@ fn split_by_time(tests: &[String], known: &std::collections::HashMap<String, f64
         }
     }
     parts.into_iter().map(|(_, tests)| tests).collect()
+}
+
+/// Below this a chunk from the queue is not worth a runner start of its own (about 3 s), unless it is all that is left.
+const SMALLEST_CHUNK_SECONDS: f64 = 15.0;
+
+/// The classes kept back from the split, the heaviest first, for the devices to take as each is done.
+struct TailQueue {
+    classes: std::sync::Mutex<std::collections::VecDeque<(f64, Vec<String>)>>,
+    devices: usize,
+}
+
+impl TailQueue {
+    /// The next chunk for a device that is done: classes worth an even share of what is left, at least 15 s, so the
+    /// first device done takes the most and the last chunks are small. Empty when nothing is left.
+    fn take(&self) -> Vec<String> {
+        let mut left = self.classes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let left_seconds: f64 = left.iter().map(|(seconds, _)| seconds).sum();
+        let wanted = (left_seconds / self.devices as f64).max(SMALLEST_CHUNK_SECONDS);
+        let mut chunk = Vec::new();
+        let mut chunk_seconds = 0.0;
+        // A rest too small for a runner start of its own goes with this chunk.
+        while chunk_seconds < wanted || left_seconds - chunk_seconds < SMALLEST_CHUNK_SECONDS {
+            let Some((seconds, class)) = left.pop_front() else { break };
+            chunk_seconds += seconds;
+            chunk.extend(class);
+        }
+        chunk
+    }
+
+    fn is_empty(&self) -> bool {
+        self.classes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+    }
 }
 
 /// Where a test run's time went, phase by phase, as far as ddp saw it: the boot only for emulators `ddp up` made
@@ -1526,7 +1606,7 @@ pub fn test(args: &mut Args) -> Result<i32> {
     let shards = devices.len();
     let mut listing = None;
     let mut runs: Vec<DeviceRun> = if shards == 1 {
-        vec![run_tests_on(&devices[0], &runners[0], &Part::Asked(&asked), &plan)?]
+        vec![run_tests_on(&devices[0], &runners[0], &Part::Asked(&asked), None, &plan)?]
     } else {
         // Split by time, not by AndroidJUnitRunner's numShards: that one splits by count, and on one suite of 360
         // tests its two halves took 205 s and 264 s.
@@ -1538,18 +1618,18 @@ pub fn test(args: &mut Args) -> Result<i32> {
             );
         };
         listing = Some(py::round_f(started.elapsed().as_secs_f64(), 1));
-        let parts = split_by_time(&tests, &last_times, shards);
+        let (parts, tail) = split_with_tail(&tests, &last_times, shards);
         std::thread::scope(|scope| {
             let running: Vec<_> = devices
                 .iter()
                 .zip(&runners)
                 .zip(&parts)
                 .map(|((device, runner), part)| {
-                    let (plan, context) = (&plan, ctx());
+                    let (plan, tail, context) = (&plan, &tail, ctx());
                     scope.spawn(move || {
                         // The session's folder and output mode are per thread.
                         state::use_context(context.session_name.as_deref(), context.json);
-                        run_tests_on(device, runner, &Part::Named(part), plan)
+                        run_tests_on(device, runner, &Part::Named(part), Some(tail), plan)
                     })
                 })
                 .collect();
@@ -1631,7 +1711,7 @@ pub fn test(args: &mut Args) -> Result<i32> {
             result["stopped"] = json!(stopped);
             result["devices"] = runs
                 .iter()
-                .map(|r| json!({"device": r.device, "passed": r.run.passed, "failed": r.run.failed.len(), "skipped": r.run.skipped, "seconds": r.seconds}))
+                .map(|r| json!({"device": r.device, "passed": r.run.passed, "failed": r.run.failed.len(), "skipped": r.run.skipped, "seconds": r.seconds, "from_tail": r.from_tail}))
                 .collect();
         }
         say!("{}", py::dumps(&result));
@@ -2672,7 +2752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_split_by_time_keeps_classes_whole_and_evens_the_devices_out() {
+    fn the_deal_keeps_classes_whole_and_evens_the_devices_out() {
         let tests: Vec<String> = ["a.Long#one", "a.Long#two", "a.Mid#one", "a.Short#one", "a.Short#two", "a.New#one"]
             .map(String::from)
             .to_vec();
@@ -2687,18 +2767,57 @@ mod tests {
         .into();
         // Long 80 to the first device; Mid 40, Short 20 and New (the mean, 28) to the second: 80 against 88.
         assert_eq!(
-            split_by_time(&tests, &known, 2),
+            deal(weigh_classes(&tests, &known), 2),
             vec![
                 vec!["a.Long#one".to_string(), "a.Long#two".into()],
                 vec!["a.Mid#one".to_string(), "a.New#one".into(), "a.Short#one".into(), "a.Short#two".into()],
             ]
         );
         // No times yet: by count, whole classes, the listing's order for classes that weigh the same.
-        let by_count = split_by_time(&tests, &std::collections::HashMap::new(), 2);
+        let by_count = deal(weigh_classes(&tests, &std::collections::HashMap::new()), 2);
         assert_eq!(by_count[0], vec!["a.Long#one".to_string(), "a.Long#two".into(), "a.Mid#one".into()]);
         assert_eq!(by_count[1], vec!["a.Short#one".to_string(), "a.Short#two".into(), "a.New#one".into()]);
         // More devices than classes: some get nothing.
-        assert_eq!(split_by_time(&tests[..2], &known, 3).iter().filter(|part| part.is_empty()).count(), 2);
+        assert_eq!(deal(weigh_classes(&tests[..2], &known), 3).iter().filter(|part| part.is_empty()).count(), 2);
+    }
+
+    #[test]
+    fn a_split_keeps_the_shortest_classes_back_for_the_device_done_first() {
+        // One class of 300 s, one of 250 s, and 60 classes of 1 s to 6 s: 765 s, a tenth of it is 76.5 s.
+        let mut known =
+            std::collections::HashMap::from([("a.Big#one".to_string(), 300.0), ("a.Mid#one".into(), 250.0)]);
+        known.extend((0..60).map(|n| (format!("a.Small{n}#one"), f64::from(1 + n % 6))));
+        let tests: Vec<String> = known.keys().cloned().collect();
+        let (parts, tail) = split_with_tail(&tests, &known, 2);
+        let kept_back: Vec<String> =
+            std::iter::from_fn(|| Some(tail.take()).filter(|chunk| !chunk.is_empty())).flatten().collect();
+        // Every test once, either in a device's share or in the queue.
+        let mut all: Vec<&String> = parts.iter().flatten().chain(&kept_back).collect();
+        all.sort();
+        let mut listed: Vec<&String> = tests.iter().collect();
+        listed.sort();
+        assert_eq!(all, listed);
+        let seconds = |tests: &[String]| tests.iter().map(|test| known[test]).sum::<f64>();
+        assert!(seconds(&kept_back) <= 765.0 * TAIL_SHARE && seconds(&kept_back) > 60.0);
+        assert!(!kept_back.contains(&"a.Big#one".to_string()) && !kept_back.contains(&"a.Mid#one".to_string()));
+    }
+
+    #[test]
+    fn the_queue_gives_the_first_device_done_the_most_and_no_chunk_under_15_s_but_the_last() {
+        let queue = |seconds: &[f64]| TailQueue {
+            classes: std::sync::Mutex::new(
+                seconds.iter().enumerate().map(|(n, s)| (*s, vec![format!("a.C{n}#one")])).collect(),
+            ),
+            devices: 2,
+        };
+        // 80 s left over 2 devices: 40 s, then half of the 40 s left (20 s), then the 20 s rest.
+        let tail = queue(&[10.0; 8]);
+        let sizes: Vec<usize> = std::iter::from_fn(|| Some(tail.take().len()).filter(|n| *n > 0)).collect();
+        assert_eq!(sizes, vec![4, 2, 2]);
+        // A rest under 15 s goes with the chunk before it: 12 s left after 10 s is taken together.
+        let tail = queue(&[10.0, 6.0, 6.0]);
+        assert_eq!(tail.take().len(), 3);
+        assert!(tail.is_empty() && tail.take().is_empty());
     }
 
     #[test]
