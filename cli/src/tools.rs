@@ -480,6 +480,12 @@ fn resumed_in_front(activities: &str, app: &str) -> bool {
     resumed_apps(activities).contains(&app)
 }
 
+/// Whether Android names one of the app's activities as the resumed one now.
+pub fn android_in_front(device: &str, app: &str) -> bool {
+    let Ok(adb) = adb_path() else { return false };
+    resumed_in_front(&capture(&adb, &["-s", device, "shell", "dumpsys", "activity", "activities"]).stdout, app)
+}
+
 /// `; in front: <package>, not <app>` when another app's activity is resumed over the app (a USB install or a
 /// permission dialog); empty when the app is in front or the device does not say.
 pub fn android_front_note(device: &str, app: &str) -> String {

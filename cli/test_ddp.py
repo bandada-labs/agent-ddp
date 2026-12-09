@@ -970,6 +970,26 @@ with tempfile.TemporaryDirectory() as directory:
                     env={"PATH": f"{open_adb.parent}:{os.environ['PATH']}"})
     assert opened.returncode == 0 and f"opened {link} on android links-fake" in opened.stdout, opened.stdout + opened.stderr
     assert "-d 'myapp://open?app=bills&screen=it'\\''s' -p 'dev.example'" in open_log.read_text(), open_log.read_text()
+    # am start -W that ends after "Starting:" without a word (chaos night, 2026-12-09): Android's answer on what is in
+    # front decides, and a launch that did fail says am's exit code.
+    cut_adb = Path(directory, "cut", "adb")
+    cut_adb.parent.mkdir()
+    in_front = Path(directory, "cut-in-front")
+    cut_adb.write_text("#!/bin/sh\ncase \"$*\" in\n"
+                       "  *resolve-activity*) echo 'com.cut/.Main';;\n"
+                       "  *'am start'*) echo 'Stopping: com.cut'; echo 'Starting: Intent { cmp=com.cut/.Main }'; exit 255;;\n"
+                       f"  *'dumpsys activity activities'*) [ -f {in_front} ] && echo '  topResumedActivity=ActivityRecord{{9b2 u0 com.cut/.Main t12}}';;\n"
+                       "esac\nexit 0\n")
+    cut_adb.chmod(0o755)
+    cut_env = {"PATH": f"{cut_adb.parent}:{os.environ['PATH']}"}
+    not_there = ddp_in(directory, "launch", "cut-fake", "--app", "com.cut", "--platform", "android", "--session", "cut", env=cut_env)
+    assert not_there.returncode == 1 and "could not launch com.cut: Stopping: com.cut\nStarting: Intent { cmp=com.cut/.Main } (exit 255)" in not_there.stderr, \
+        not_there.stdout + not_there.stderr
+    in_front.write_text("")
+    there = ddp_in(directory, "launch", "cut-fake", "--app", "com.cut", "--platform", "android", "--session", "cut", env=cut_env)
+    assert there.returncode == 0 and there.stdout.startswith(
+        "launched com.cut on android cut-fake; am ended (exit 255) before it said how the start went, and Android has com.cut in front\n"), \
+        there.stdout + there.stderr
     double = ddp_in(directory, "double-tap", "10,10", "--device", "runner-fake", env=host)
     assert double.returncode == 0 and re.fullmatch(r"double-tap 10,10 on runner-fake in \d+ms; nothing changed within 1000ms; no checks \(no SDK\)\n", double.stdout), double.stdout + double.stderr
     ddp_in(directory, "swipe", "Save", "0,0", "--for", "200ms", "--device", "runner-fake", env=host)

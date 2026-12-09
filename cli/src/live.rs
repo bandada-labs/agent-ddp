@@ -268,14 +268,25 @@ pub fn launch(args: &mut Args) -> Result<i32> {
     }
     .map_err(|e| failure(e.to_string(), "command_failed", None))?;
     let said = String::from_utf8_lossy(&started.stdout).into_owned() + &String::from_utf8_lossy(&started.stderr);
+    let exit =
+        started.status.code().map(|code| format!(" (exit {code})")).unwrap_or_else(|| " (ended by a signal)".into());
+    let mut front = String::new();
     if !started.status.success() || said.contains("Error") {
-        fail!(
-            format!("could not launch {app}: {}", said.trim()),
-            "launch_failed",
-            format!("ddp doctor {device} --app {app}")
-        );
+        // am start -W says "Status:" or "Error:" on every path it ends by itself. Output that stops at "Starting:"
+        // means am or adb ended early, before the start was through (chaos night, 2026-12-09): Android's own answer
+        // on what is in front decides, not that exit code.
+        let cut_short = platform != "ios" && said.contains("Starting:") && !said.contains("Status:");
+        if !(cut_short && !said.contains("Error") && in_front_within(&device, &app, Duration::from_secs(5))) {
+            fail!(
+                format!("could not launch {app}: {}{exit}", said.trim()),
+                "launch_failed",
+                format!("ddp doctor {device} --app {app}")
+            );
+        }
+        front = format!("; am ended{exit} before it said how the start went, and Android has {app} in front");
+    } else if platform != "ios" {
+        front = crate::tools::android_front_note(&device, &app);
     }
-    let front = if platform == "ios" { String::new() } else { crate::tools::android_front_note(&device, &app) };
     say!("launched {app} on {platform} {device}{front}");
     // The old run's endpoint may still be on disk: wait until the new run's answers.
     let Some((session, snapshot)) = session_after_start(&platform, &device, &app, Duration::from_secs(15))? else {
@@ -334,6 +345,21 @@ pub fn reset_data(platform: &str, device: &str, app: &str) -> Result<()> {
 }
 
 /// The app's launcher activity, as the package manager resolves it (`monkey` does not start every app).
+/// Whether Android has one of the app's activities resumed within `patience`: a start that was under way when am
+/// ended still gets there.
+fn in_front_within(device: &str, app: &str, patience: Duration) -> bool {
+    let deadline = Instant::now() + patience;
+    loop {
+        if crate::tools::android_in_front(device, app) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 pub fn launcher_activity(device: &str, app: &str) -> Result<String> {
     let resolved = capture(
         &adb_path()?,

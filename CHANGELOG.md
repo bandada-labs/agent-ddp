@@ -21,6 +21,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 - `ddp wait` ends by its `--timeout`, counted from the command's start. On an app that sent no frames (a blocked main thread), it ran past the timeout by the connect time plus half a second, so a caller with the same timeout stopped ddp before its answer.
 - `ddp open <link>` on Android passes the whole link to the app. adb hands the command to the device's shell as one line, so a link with `&` was cut there and the rest ran as a second command.
+- `ddp launch` on Android no longer reports a failed launch when `am start` ends after "Starting:" without saying how the start went, while Android has the app in front. A launch that did fail says am's exit code.
 
 ## 0.6.4 (2026-12-05)
 
