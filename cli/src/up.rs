@@ -124,9 +124,11 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if args.port.is_some() && platform == "ios" {
         fail!("--port is for the Android emulator: a simulator has no port", "bad_option", "ddp up --platform ios");
     }
-    if args.slim && platform == "ios" {
-        fail!("--slim is for the Android emulator for now", "bad_option", "ddp up --platform ios");
+    if (args.slim || args.full || args.keep.is_some()) && platform == "ios" {
+        fail!("--slim, --full and --keep are for the Android emulator for now", "bad_option", "ddp up --platform ios");
     }
+    // Slim is the default (owner, 2026-12-09): an idle emulator with the apps on took three times the CPU.
+    let slim = !args.full;
     if args.wait_network && platform == "ios" {
         fail!(
             "--wait-network is for the Android emulator: a simulator shares the Mac's network",
@@ -147,7 +149,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             min_free: args.min_free.as_deref(),
             hwui: args.hwui.as_deref(),
             clean: args.clean,
-            slim: args.slim,
+            slim,
             keep: args.keep.as_deref(),
             wait_network: args.wait_network,
         };
@@ -175,7 +177,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if args.clean {
         device["clean"] = json!(true);
     }
-    if args.slim {
+    if slim && platform == "android" {
         device["slim"] = json!(true);
     }
     if args.wait_network {
@@ -242,8 +244,10 @@ fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
         None => String::new(),
     };
     let hwui = device["hwui"].as_str().map(|hwui| format!("; debug.hwui.renderer={hwui}")).unwrap_or_default();
-    let off =
-        device["off"].as_array().map(|off| format!("; {} built-in apps off (--slim)", off.len())).unwrap_or_default();
+    let off = device["off"]
+        .as_array()
+        .map(|off| format!("; {} built-in apps off (--full keeps them on)", off.len()))
+        .unwrap_or_default();
     let network = match (device["network"].as_f64(), device["network"].as_str()) {
         (Some(waited), _) => format!("; waited {}s for the network", py::float(waited)),
         (_, Some("up")) => "; network up".to_string(),
@@ -706,7 +710,7 @@ fn wait_for_network(adb: &str, serial: &str, patience: Duration) -> Option<Durat
     }
 }
 
-/// What `--slim` turns off: built-in apps that run in the background of an idle emulator and that a UI test of
+/// What slim (the default) turns off: built-in apps that run in the background of an idle emulator and that a UI test of
 /// another app does not need. On ddp_base (API 36, google_apis) they took 12.4 CPU seconds a minute of an idle
 /// emulator, 4.3 with them off, and about 470 MB of the guest's memory (the host's stays the same: the guest keeps
 /// the pages it touched). The keyboard, the launcher, Settings (the focus check opens it), System UI, Play services
@@ -1598,7 +1602,7 @@ mod tests {
         assert!(up_answer(&late, 9.0, false).ends_with("(cold boot); network not up yet (--wait-network waits for it)"));
         assert_eq!(serde_json::from_str::<Value>(&up_answer(&late, 9.0, true)).unwrap()["network"], "not yet");
         let slim = json!({"platform": "android", "device": "emulator-5554", "boot": "cold", "off": ["a.b", "c.d"]});
-        assert!(up_answer(&slim, 3.8, false).ends_with("(cold boot); 2 built-in apps off (--slim)"));
+        assert!(up_answer(&slim, 3.8, false).ends_with("(cold boot); 2 built-in apps off (--full keeps them on)"));
         assert_eq!(serde_json::from_str::<Value>(&up_answer(&slim, 3.8, true)).unwrap()["off"], json!(["a.b", "c.d"]));
     }
 

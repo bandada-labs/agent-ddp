@@ -43,9 +43,9 @@ pub struct Args {
     pub min_free: Option<String>,
     /// `up --clean`: end the idle Gradle daemons when memory is short, then look again.
     pub clean: bool,
-    /// `up --slim`: turn the emulator's built-in apps off after the boot, but the ones in `keep`.
+    /// `up --slim`: asked for by name. Android turns the built-in apps off unless `up --full`.
     pub slim: bool,
-    /// `up --keep`: the packages `--slim` leaves on, comma separated.
+    /// `up --keep`: the built-in apps slim leaves on, comma separated.
     pub keep: Option<String>,
     /// `up --wait-network`: return only once the emulator's guest has a network address of its own.
     pub wait_network: bool,
@@ -235,8 +235,9 @@ pub fn parser() -> Command {
             .arg(opt("hwui", "Android: what the apps in the guest draw with (the property debug.hwui.renderer), set after the boot").value_parser(["skiagl", "skiavk"]))
             .arg(opt("min-free", "Android, Linux: refuse to boot with less memory available than this, in GB (default: the AVD's RAM + 2; 0 for no bar, and no stall bar either)"))
             .arg(flag("clean", "Android, Linux: when memory is short, end the Gradle daemons Gradle marked idle (as ddp clean does) and look again; kept for a restart"))
-            .arg(flag("slim", "Android: turn the emulator's built-in apps off after the boot (search, assistant, messages, Chrome, the dialer...), so their background work does not take CPU from the tests; kept for a restart"))
-            .arg(opt("keep", "Android, with --slim: packages to leave on, comma separated (com.android.chrome for a test that opens a link)").requires("slim"))
+            .arg(flag("slim", "Android: the default, kept for callers that pass it: the emulator's built-in apps are turned off after the boot"))
+            .arg(flag("full", "Android: keep the emulator's built-in apps on (search, assistant, messages, Chrome, the dialer...); by default they are turned off after the boot, so their background work does not take CPU from the tests").conflicts_with("slim"))
+            .arg(opt("keep", "Android: built-in apps to leave on, comma separated (com.android.chrome for a test that opens a link)").conflicts_with("full"))
             .arg(flag("wait-network", "Android: return only once the guest has a network address of its own (from the snapshot it comes 7 to 15 s after the boot), up to 30 s; kept for a restart"))
             .arg(opt("port", "Android: the emulator's console port, even, 5554 to 5682 (default: the first free one from 5560)")
                 .value_parser(clap::value_parser!(u16))))
