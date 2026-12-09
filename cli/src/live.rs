@@ -259,7 +259,15 @@ pub fn launch(args: &mut Args) -> Result<i32> {
         command.output()
     } else {
         let component = launcher_activity(&device, &app)?;
-        let mut command = vec!["-s".to_string(), device.clone(), "shell".into(), "am start -S -W -n".into(), component];
+        // The launcher's own intent: a later tap on the icon then finds this task, where a bare -n stacks a second
+        // activity on it (2026-12-09).
+        let mut command = vec![
+            "-s".to_string(),
+            device.clone(),
+            "shell".into(),
+            "am start -S -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n".into(),
+            component,
+        ];
         for (key, value) in &values {
             // adb shell joins its arguments into one line for the device's shell.
             command.extend(["--es".into(), shell_quoted(key), shell_quoted(value)]);

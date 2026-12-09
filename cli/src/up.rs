@@ -1292,7 +1292,24 @@ pub fn start_app(platform: &str, device: &str, app: &str) -> Result<()> {
         capture("xcrun", &["simctl", "launch", device, app])
     } else {
         let component = live::launcher_activity(device, app)?;
-        capture(&adb_path()?, &["-s", device, "shell", "am", "start", "-W", "-n", &component])
+        // As a launcher tap, so a running app comes to the front and a later tap finds the same task.
+        capture(
+            &adb_path()?,
+            &[
+                "-s",
+                device,
+                "shell",
+                "am",
+                "start",
+                "-W",
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "-n",
+                &component,
+            ],
+        )
     };
     if started.code != 0 || started.stdout.contains("Error") {
         fail!(format!("could not start {app}: {}{}", started.stderr.trim(), started.stdout.trim()), "launch_failed");

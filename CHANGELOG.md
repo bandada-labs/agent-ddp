@@ -30,6 +30,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 - `ddp open <link>` on Android passes the whole link to the app. adb hands the command to the device's shell as one line, so a link with `&` was cut there and the rest ran as a second command.
 - An emulator started again after it died asks room for itself only (its AVD's RAM plus 2 GB). It asked for the first boot's `--min-free`, which can hold room for two emulators, so the restart was refused with enough memory for one.
 - `ddp launch` on Android no longer reports a failed launch when `am start` ends after "Starting:" without saying how the start went, while Android has the app in front. A launch that did fail says am's exit code.
+- `ddp launch` and `ddp up --install` on Android start the app with the launcher's intent (action MAIN, category LAUNCHER), as Android Studio's Run and a tap on the icon do. The app saw no action and no category, and a later tap on its icon stacked a second copy of the activity on the task.
 
 ## 0.6.4 (2026-12-05)
 
