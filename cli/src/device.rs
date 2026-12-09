@@ -1944,9 +1944,10 @@ fn settle_after_rotation(args: &Args) -> &'static str {
     state::push_capture(false);
     let settled = if without_library { crate::runner::wait(&settle) } else { wait(&mut settle) };
     state::pop_capture();
+    // A timeout is not proof the screen still turns: the first look may spend the 3 s installing ddp's runner.
     match settled {
         Ok(_) => "; the screen settled",
-        Err(_) => "; the screen was still changing after 3s, wait --settled before a touch",
+        Err(_) => "; did not see the screen hold still within 3s, wait --settled 300ms before a touch",
     }
 }
 
