@@ -1,3 +1,4 @@
+mod android_slim;
 mod args;
 mod checks;
 mod compare;

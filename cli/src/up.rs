@@ -5,10 +5,10 @@
 //! the base's quickboot snapshot, or on the graphics card a snapshot of its own per renderer, made on first use.
 //! Only devices listed in `.ddp/devices.json` are ever shut down or deleted by `ddp down`.
 use crate::args::Args;
-use crate::ios_slim;
 use crate::live;
 use crate::py;
 use crate::state::{adb_path, capture, ctx, failure, now_ms, read_json, write_file, Failure, Result};
+use crate::{android_slim, ios_slim};
 use crate::{fail, say};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -692,7 +692,7 @@ struct Asked<'a> {
     clean: bool,
     /// Turn the built-in apps off after the boot.
     slim: bool,
-    /// The packages `slim` leaves on, comma separated.
+    /// What `slim` leaves on, comma separated: categories of `android_slim` or packages.
     keep: Option<&'a str>,
     /// Return only once the guest has a network address of its own.
     wait_network: bool,
@@ -701,6 +701,16 @@ struct Asked<'a> {
 /// Boots the emulator on a free port of ddp's range, or on the port given (an emulator of ddp's being started again).
 fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep, wait_network } = *asked;
+    // Before the memory guard and the boot: a mistyped --keep costs nothing.
+    let wanted_off = match slim.then(|| android_slim::wanted_off(keep)) {
+        Some(Err(unknown)) => fail!(
+            format!("--keep: {} is neither a category nor an app of the slim table", unknown.join(", ")),
+            "bad_option",
+            android_slim::categories_text()
+        ),
+        Some(Ok(wanted)) => Some(wanted),
+        None => None,
+    };
     let display = if gpu == Some(Gpu::Host) { host_display()? } else { None };
     crate::memory::guard(base_name, min_free, clean)?;
     if !avd_exists(base_name)? {
@@ -787,8 +797,8 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
             );
         }
     }
-    if slim {
-        device["off"] = json!(turn_built_in_apps_off(&adb, &serial, keep));
+    if let Some(wanted) = &wanted_off {
+        device["off"] = json!(turn_built_in_apps_off(&adb, &serial, wanted));
     }
     // Without --wait-network one look, so the caller knows: many apps' tests need no network, and the wait costs
     // about 8 s on every boot and every restart.
@@ -829,39 +839,9 @@ fn wait_for_network(adb: &str, serial: &str, patience: Duration) -> Option<Durat
     }
 }
 
-/// What slim (the default) turns off: built-in apps that run in the background of an idle emulator and that a UI test of
-/// another app does not need. On ddp_base (API 36, google_apis) they took 12.4 CPU seconds a minute of an idle
-/// emulator, 4.3 with them off, and about 470 MB of the guest's memory (the host's stays the same: the guest keeps
-/// the pages it touched). The keyboard, the launcher, Settings (the focus check opens it), System UI, Play services
-/// and WebView stay on.
-const SLIM_OFF: [&str; 21] = [
-    "com.android.chrome",
-    "com.google.android.apps.docs",
-    "com.google.android.apps.maps",
-    "com.google.android.apps.messaging",
-    "com.google.android.apps.photos",
-    "com.google.android.apps.safetyhub",
-    "com.google.android.apps.wallpaper",
-    "com.google.android.apps.wellbeing",
-    "com.google.android.apps.youtube.music",
-    "com.google.android.as",
-    "com.google.android.as.oss",
-    "com.google.android.calendar",
-    "com.google.android.contacts",
-    "com.google.android.deskclock",
-    "com.google.android.dialer",
-    "com.google.android.documentsui",
-    "com.google.android.gm",
-    "com.google.android.googlequicksearchbox",
-    "com.google.android.settings.intelligence",
-    "com.google.android.tts",
-    "com.google.android.youtube",
-];
-
-/// Turns the `SLIM_OFF` apps this image has off for the user (`pm disable-user`), but the ones in `keep`. Returns the
-/// ones the package manager then lists as off: an app the image lacks, or one that refused, is not named.
-fn turn_built_in_apps_off(adb: &str, serial: &str, keep: Option<&str>) -> Vec<String> {
-    let kept: Vec<&str> = keep.map(|keep| keep.split(',').map(str::trim).collect()).unwrap_or_default();
+/// Turns the apps of `wanted` this image has off for the user (`pm disable-user`). Returns the ones the package
+/// manager then lists as off: an app the image lacks, or one that refused, is not named.
+fn turn_built_in_apps_off(adb: &str, serial: &str, wanted: &BTreeSet<&str>) -> Vec<String> {
     let shell = |words: &[&str]| capture(adb, &[&["-s", serial, "shell"][..], words].concat()).stdout;
     let listed = |flag: &str| -> Vec<String> {
         shell(&["pm", "list", "packages", flag])
@@ -870,10 +850,7 @@ fn turn_built_in_apps_off(adb: &str, serial: &str, keep: Option<&str>) -> Vec<St
             .collect()
     };
     let installed = listed("-e");
-    let wanted: Vec<&str> = SLIM_OFF
-        .into_iter()
-        .filter(|package| !kept.contains(package) && installed.iter().any(|on| on == package))
-        .collect();
+    let wanted: Vec<&str> = wanted.iter().copied().filter(|package| installed.iter().any(|on| on == package)).collect();
     if wanted.is_empty() {
         return Vec::new();
     }
@@ -1657,17 +1634,14 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&adb, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let off = turn_built_in_apps_off(adb.to_str().unwrap(), "emulator-5560", Some("com.android.chrome, x.y"));
+        let wanted = android_slim::wanted_off(Some("com.android.chrome")).unwrap();
+        let off = turn_built_in_apps_off(adb.to_str().unwrap(), "emulator-5560", &wanted);
         assert_eq!(off, vec!["com.google.android.dialer".to_string()]);
         let said = std::fs::read_to_string(&asked).unwrap();
         assert!(said.contains("pm disable-user --user 0 com.google.android.apps.messaging"));
         assert!(!said.contains("disable-user --user 0 com.android.chrome"));
         assert!(said.lines().all(|line| line.starts_with("-s emulator-5560 shell ")));
         let _ = std::fs::remove_dir_all(&folder);
-        let mut sorted = SLIM_OFF.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(sorted, SLIM_OFF.to_vec());
     }
 
     #[test]

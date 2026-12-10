@@ -1366,6 +1366,10 @@ with tempfile.TemporaryDirectory() as directory:
     ios_keep = ddp_in(directory, "up", "--platform", "ios", "--keep", "store,nothing", env=up_home)
     assert ios_keep.returncode == 1 and "--keep: nothing is neither a category nor a service" in ios_keep.stderr, ios_keep.stderr
     assert "store (App Store, Push & Media, about 80 MB): Remote push notifications" in ios_keep.stderr, ios_keep.stderr
+    # Android --keep takes categories or packages of its table the same way, refused before the memory guard and the boot.
+    android_keep = ddp_in(directory, "up", "--platform", "android", "--keep", "phone,com.example.app", env=up_home)
+    assert android_keep.returncode == 1 and "--keep: com.example.app is neither a category nor an app" in android_keep.stderr, android_keep.stderr
+    assert "browser (Chrome): a link the app opens outside itself finds no browser; com.android.chrome" in android_keep.stderr, android_keep.stderr
     ios_full = ddp_in(directory, "up", "--platform", "ios", "--full", env=up_home)
     assert ios_full.returncode == 1 and "iOS simulators run on a Mac only" in ios_full.stderr, ios_full.stderr
     both = ddp_in(directory, "up", "--platform", "android", "--full", "--slim", env=up_home)
