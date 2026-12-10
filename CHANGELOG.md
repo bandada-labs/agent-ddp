@@ -27,6 +27,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Fixed
 
+- Android `tap` with the library touched a Compose element that the platform's action bar or a `Toolbar` lay over, in an app drawn edge to edge, and the touch went to the bar. The bars take every touch by their own code; the hit test now counts them, so the tap uses a point the bar leaves free or is refused as `covered`.
 - `ddp background` without `--app` on Android refuses when another app is in front (`not_in_front`), naming both. It took the session's app, sent it away and brought it back, so the app that was in front ended behind it.
 - The last lines of an emulator that died also show its last 'detected a hanging thread' line when the five at the end are teardown after it.
 - `ddp down` on Android waits until adb drops the emulator (up to 10 s). adb listed it as offline for a few seconds after the process ended, and a `ddp up` on the same port right after failed with `port_taken`.

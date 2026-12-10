@@ -183,6 +183,7 @@ internal object Hit {
             !Dispatch.noAppTouchCode(view) -> Taker.Unknown
             // View.onTouchEvent takes a touch when the view is clickable in any way, enabled or not.
             view.isClickable || view.isLongClickable || view.isContextClickable || view.tooltipText != null -> Taker.OfView(view)
+            Dispatch.eatsEveryTouch(view) -> Taker.OfView(view)
             else -> null
         }
     }
@@ -397,6 +398,18 @@ private object Dispatch {
     private val decorWindow by lazy {
         runCatching { Class.forName("com.android.internal.policy.DecorView").getDeclaredField("mWindow").apply { isAccessible = true } }.getOrNull()
     }
+    /**
+     * Platform bars whose own `onTouchEvent` returns true for every touch, so nothing under them gets it. Their source
+     * says so: "An action bar always eats touch events", "Toolbars always eat touch events". Their method is the
+     * platform's, not app code; a subclass with its own touch method is still app code (mb-loqgm: an edge-to-edge app
+     * under the theme's action bar, where a tap said it reached a Compose button and went to the bar).
+     */
+    private val barsEatingEveryTouch = setOf(
+        "com.android.internal.widget.ActionBarContainer",
+        "android.widget.Toolbar",
+        "androidx.appcompat.widget.ActionBarContainer",
+        "androidx.appcompat.widget.Toolbar",
+    )
     private val ownDispatch = HashMap<Class<*>, Boolean>()
     private val ownTouchCode = HashMap<Class<*>, Boolean>()
 
@@ -466,10 +479,13 @@ private object Dispatch {
         return !ownTouchCode.getOrPut(view.javaClass) {
             classesBelow(view.javaClass, View::class.java).any { type ->
                 type != ViewGroup::class.java && declares(type, "dispatchTouchEvent") ||
-                    type != TextView::class.java && declares(type, "onTouchEvent")
+                    type != TextView::class.java && type.name !in barsEatingEveryTouch && declares(type, "onTouchEvent")
             }
         }
     }
+
+    /** One of [barsEatingEveryTouch], or a class built on one: it takes every touch whether clickable or not. */
+    fun eatsEveryTouch(view: View): Boolean = classesBelow(view.javaClass, View::class.java).any { it.name in barsEatingEveryTouch }
 
     /** A window root whose window callback (the Activity or Dialog) changes `dispatchTouchEvent`. */
     fun windowCallbackDecides(root: View): Boolean {
