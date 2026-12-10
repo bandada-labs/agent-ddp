@@ -155,7 +155,7 @@ ddp up --platform ios --install Build/App.app --app <id>   # no library: the ses
 ddp tree                         # the platform's accessibility tree with refs; points (iOS) or pixels (Android)
 ddp tap "Add"                    # by label, id or ref; prints what changed, with refs; no checks (no SDK)
 ddp wait text "Saved"            # wait id|text [--gone], wait --settled 300ms and find text|id read the same tree
-ddp scroll down --to "Privacy"   # slow, no fling; scroll up|down|left|right [--in <list>] alone moves once
+ddp scroll down --to "Privacy"   # slow, no fling; scroll up|down|left|right [--in <list>] alone moves once (not with the iOS library yet)
 ddp type "mañana" --into "Email" --clear   # empties the field first; non-ASCII goes in as a paste (iOS, after permission grant paste) or set text (Android); press Escape|Up|Down|Left|Right, Android Home|Recents|Notifications
 ddp permission grant camera      # iOS simctl privacy service or paste, Android runtime permission the app declares (CAMERA); ddp devices lists what runs
 ddp walk start "add a note, then delete it"   # every action from here is a step with a screenshot

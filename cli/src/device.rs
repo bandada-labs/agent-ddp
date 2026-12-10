@@ -235,11 +235,16 @@ pub fn scroll(args: &mut Args) -> Result<i32> {
     if crate::runner::device_mode(args) {
         return crate::runner::scroll(args);
     }
-    fail!(
-        "scroll works without the library only (--device, or a session ddp up made) for now",
-        "not_supported",
-        "ddp swipe 200,600 200,200 moves the content with the library"
-    );
+    let session = require_session()?;
+    if session["platform"] == "ios" {
+        // Not checked on a simulator yet: the iOS library's touches may fling where Android's do not.
+        fail!(
+            "scroll with the iOS library is not checked yet; it works without the library (--device)",
+            "not_supported",
+            "ddp swipe 200,600 200,200 moves the content with the library"
+        );
+    }
+    crate::hit::scroll(args, &session)
 }
 
 /// Live: until an element is drawn, a label shows, or nothing changes for a while.

@@ -1281,21 +1281,25 @@ pub fn press(args: &Args) -> Result<i32> {
 /// One scroll moves the content by this share of its area, slowly, and holds still before letting go: nothing flings,
 /// so each scroll moves about as far and `--to` does not fly past what it looks for.
 const SCROLL_SHARE: f64 = 0.4;
-const SCROLL_MS: f64 = 500.0;
-const SCROLL_STILL_MS: u64 = 100;
+pub const SCROLL_MS: f64 = 500.0;
+pub const SCROLL_STILL_MS: u64 = 100;
 /// `scroll --to` gives up after this many scrolls.
-const MAX_SCROLLS: usize = 15;
+pub const MAX_SCROLLS: usize = 15;
 
 /// The finger's way for one scroll across the middle of `area`: `down` shows what is below, so the finger goes up.
-fn stroke(direction: &str, [x, y, w, h]: [f64; 4]) -> Action {
+pub fn scroll_way(direction: &str, [x, y, w, h]: [f64; 4]) -> ((f64, f64), (f64, f64)) {
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     let (dx, dy) = (w * SCROLL_SHARE / 2.0, h * SCROLL_SHARE / 2.0);
-    let (from, to) = match direction {
+    match direction {
         "down" => ((cx, cy + dy), (cx, cy - dy)),
         "up" => ((cx, cy - dy), (cx, cy + dy)),
         "right" => ((cx + dx, cy), (cx - dx, cy)),
         _ => ((cx - dx, cy), (cx + dx, cy)),
-    };
+    }
+}
+
+fn stroke(direction: &str, area: [f64; 4]) -> Action {
+    let (from, to) = scroll_way(direction, area);
     Action::Drag { from, to, ms: SCROLL_MS, hold: 0, still: SCROLL_STILL_MS }
 }
 
@@ -1384,11 +1388,11 @@ pub fn scroll(args: &Args) -> Result<i32> {
     )
 }
 
-fn count(n: usize, what: &str) -> String {
+pub fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-fn opposite(direction: &str) -> &'static str {
+pub fn opposite(direction: &str) -> &'static str {
     match direction {
         "down" => "up",
         "up" => "down",

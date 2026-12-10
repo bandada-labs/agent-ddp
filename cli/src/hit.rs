@@ -26,6 +26,10 @@ const SETTLE_WAIT_MS: u64 = 3000;
 const BUSY_SAMPLE_MS: u64 = 100;
 /// Two frames closer than this (in the platform's unit) are the same place: the element is not moving.
 const STILL: f64 = 0.5;
+/// One finger move per display frame while scrolling, so the app sees the speed of a real finger.
+const SCROLL_FRAME_MS: u64 = 16;
+/// Below this alpha an element is not drawn for a person (as `wait` reads it).
+const VISIBLE_ALPHA: f64 = 0.05;
 
 pub fn tap(args: &mut Args) -> Result<i32> {
     if crate::runner::device_mode(args) {
@@ -530,6 +534,129 @@ pub fn gesture(args: &mut Args) -> Result<i32> {
     };
     say!("{gesture} {from_text} {places}; {outcome}");
     Ok(0)
+}
+
+/// `scroll up|down|left|right [--in <element>] [--to <text>]` with the library: the same slow finger as without it,
+/// on `input.touch`, and the app's own frames say what moved and when the element is on screen.
+pub fn scroll(args: &Args, session: &Value) -> Result<i32> {
+    use crate::runner::{count, opposite, MAX_SCROLLS};
+    let direction = args.value.clone().unwrap_or_default();
+    let within = args.within.as_deref().map(crate::queries::resolve_ref).transpose()?;
+    let target = args.end.as_deref().map(crate::queries::resolve_ref).transpose()?;
+    let started = Instant::now();
+    let before = snapshot_live(session)?;
+    let Some(window) = window_size(&before.header) else {
+        fail!("the app's library gave no window size to scroll across", "not_supported", "ddp swipe 200,600 200,200");
+    };
+    let area = |frame: &Frame| -> Result<[f64; 4]> {
+        match &within {
+            Some(within) => match frame.named(within) {
+                Some(element) => Ok(rect(&element["frame"])),
+                None => fail!(format!("no element '{within}' on screen"), "unknown_element", "ddp tree -i"),
+            },
+            None => Ok([0.0, 0.0, window.0, window.1]),
+        }
+    };
+    let mut given = json!({"direction": direction});
+    for (field, text) in [("to", &target), ("in", &within)] {
+        if let Some(text) = text {
+            given[field] = json!(text);
+        }
+    }
+    // Two frames a little apart, so a clock that ticks every frame shows as busy.
+    std::thread::sleep(Duration::from_millis(BUSY_SAMPLE_MS).saturating_sub(started.elapsed()));
+    let mut settled = frame_now(session)?;
+    let busy = changed_keys(before.frames.last().unwrap(), &settled);
+    let platform = py::str(&session["platform"]);
+    let Some(target) = target else {
+        scroll_once(session, &direction, area(&settled)?)?;
+        let (changed, after, still_changing) = wait_for_change(session, &settled, &busy)?;
+        let (outcome, new) = outcome(&settled, &after, &changed, still_changing)?;
+        let outcome = outcome.replace("; look again before a second tap", "");
+        note(&platform, Vec::new(), &new, given);
+        say!("scroll {direction}; {outcome}");
+        return Ok(0);
+    };
+    for scrolls in 0..=MAX_SCROLLS {
+        let found: Vec<&Value> =
+            settled.elements().iter().filter(|e| shows(&settled, e, window) && names(e, &target)).collect();
+        if let Some(first) = found.first() {
+            let key = element_key(first);
+            let refs = crate::runner::refs_for(std::slice::from_ref(&key))?;
+            let more = if found.len() > 1 { format!(" (+{} more)", found.len() - 1) } else { String::new() };
+            let ms = started.elapsed().as_millis();
+            given["ms"] = json!(ms);
+            note(&platform, Vec::new(), &[], given);
+            say!(
+                "scroll {direction} --to {target}: {} {key} {}{more} on screen after {} in {ms}ms",
+                refs[&key],
+                py::str(&first["frame"]),
+                count(scrolls, "scroll")
+            );
+            return Ok(0);
+        }
+        if scrolls == MAX_SCROLLS {
+            break;
+        }
+        scroll_once(session, &direction, area(&settled)?)?;
+        let (changed, after, _) = wait_for_change(session, &settled, &busy)?;
+        if changed.is_empty() {
+            fail!(
+                format!(
+                    "no '{target}' after {} {direction}: the last one moved nothing (the end, or nothing scrolls there)",
+                    count(scrolls + 1, "scroll")
+                ),
+                "not_found",
+                format!("ddp scroll {} --to '{target}', or ddp tree -i", opposite(&direction))
+            );
+        }
+        settled = after;
+    }
+    fail!(format!("no '{target}' after {MAX_SCROLLS} scrolls {direction}"), "not_found", "ddp tree -i")
+}
+
+/// One slow finger across the middle of `area`, held still before it lets go, so the content does not fling.
+fn scroll_once(session: &Value, direction: &str, area: [f64; 4]) -> Result<()> {
+    use crate::runner::{scroll_way, SCROLL_MS, SCROLL_STILL_MS};
+    let (from, to) = scroll_way(direction, area);
+    let mut control = open(session)?;
+    let mut finger = |phase: &str, (x, y): (f64, f64)| {
+        control.call("input.touch", json!({"phase": phase, "x": x, "y": y})).map(|_| ())
+    };
+    let frame = Duration::from_millis(SCROLL_FRAME_MS);
+    finger("down", from)?;
+    let steps = (SCROLL_MS as u64 / SCROLL_FRAME_MS).max(1);
+    for step in 1..=steps {
+        std::thread::sleep(frame);
+        let share = step as f64 / steps as f64;
+        finger("move", (from.0 + (to.0 - from.0) * share, from.1 + (to.1 - from.1) * share))?;
+    }
+    // Moves on the same point: the velocity the app reads at the end is zero.
+    for _ in 0..SCROLL_STILL_MS / SCROLL_FRAME_MS {
+        std::thread::sleep(frame);
+        finger("move", to)?;
+    }
+    finger("up", to)?;
+    control.close();
+    Ok(())
+}
+
+/// An element a person sees: some of it inside the window and not cut away by its list (`visible: null`), not hidden
+/// by the library, drawn with some alpha.
+fn shows(frame: &Frame, element: &Value, window: (f64, f64)) -> bool {
+    element["shown"] != false
+        && element.get("visible") != Some(&Value::Null)
+        && !off_window(rect(&element["frame"]), window)
+        && f(&crate::model::element_alpha(frame, &element_key(element))) >= VISIBLE_ALPHA
+}
+
+/// What `scroll --to` takes: the element's key or id, or part of its label in any case.
+fn names(element: &Value, text: &str) -> bool {
+    if element_key(element) == text || element["id"] == text {
+        return true;
+    }
+    let wanted = crate::model::normalize_label(text).to_lowercase();
+    element["label"].as_str().is_some_and(|label| label.to_lowercase().contains(&wanted))
 }
 
 /// A box over the live app for a while, for a person watching the phone (`screen.highlight`).

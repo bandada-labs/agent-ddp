@@ -435,6 +435,8 @@ class FakeApp:
         self.locked, self.menu, self.windows, self.modal = False, False, False, False
         self.scrolls, self.save_late, self.late_id, self.status = False, 0, False, False
         self.panned = False
+        # A list of 50 messages that a finger moves by as far as it went, as a list that does not fling.
+        self.feed, self.feed_offset = False, 0
         self.frozen = False  # the main thread blocked: the header, then no frames
         self.server = socket.socket()
         self.server.bind(("127.0.0.1", 0))
@@ -465,6 +467,11 @@ class FakeApp:
             elements.append({"id": "above", "label": "Above", "tap": True, "frame": [0, -200, 100, 50]})
         nodes = [{"z": 0, "kind": "layer", "fill": "#0000FFFF", "frame": [0, 0, 100, 50]},
                  {"z": 1, "kind": "layer", "fill": "#000000FF", "frame": [0, 100, 20 + i % 3, 20]}]
+        if self.feed:
+            # The list ends at y 700: a row past it is laid out but cut away, `visible: null` as the Android library says.
+            rows = [{"label": f"Message {n}", "frame": [0, 100 + 60 * n - self.feed_offset, 390, 50]} for n in range(50)]
+            elements += [{**row, "visible": None} if row["frame"][1] >= 700 else row for row in rows]
+            nodes += [{"z": 3, "kind": "layer", "fill": "#000000FF", "frame": row["frame"]} for row in rows]
         if self.status:
             # A text known only by its label, which a tap changes in place.
             elements.append({"label": "Status: saved" if self.tapped_at is not None else "Status: idle", "frame": [0, 300, 100, 20]})
@@ -605,6 +612,9 @@ class FakeApp:
                     self.touches.append((params["phase"], round(params["x"]), round(params["y"]), clock.monotonic()))
                     if params["phase"] == "down" and params["x"] < 100 and params["y"] < 50:
                         self.tapped_at = self.stream_index
+                    if params["phase"] == "up" and self.feed:
+                        down = next(t for t in reversed(self.touches) if t[0] == "down")
+                        self.feed_offset = max(0, min(100 + 60 * 50 - 844, self.feed_offset + down[2] - round(params["y"])))
                 elif method == "screen.watch":
                     threading.Thread(target=watch, daemon=True).start()
                 elif method == "input.type":
@@ -1609,6 +1619,23 @@ with tempfile.TemporaryDirectory() as directory:
     full = ddp_in(android_dir, "recompositions", "--for", "200ms", "--full").stdout
     assert full.startswith("0.3s: 3 composables ran\n") and "androidx.compose.runtime.SideEffect" in full, full
     assert app.measuring == {"ms": 200}, app.measuring
+    # scroll with the Android library: the same slow finger as without it, held still before it lets go, and the app's
+    # frames say when the label is on screen. iOS is refused until it is checked on a simulator.
+    app.feed, app.touches = True, []
+    to = ddp_in(android_dir, "scroll", "down", "--to", "message 45")
+    assert re.fullmatch(r'scroll down --to message 45: @e\d+ Message 45 \[0, \d+, 390, 50\] on screen after 7 scrolls in \d+ms\n', to.stdout), to.stdout + to.stderr
+    phases = [t[0] for t in app.touches]
+    assert phases.count("down") == 7 and phases.count("up") == 7 and app.touches[-1][1:3] == (195, 253), app.touches[-8:]
+    # The last moves stay on the end point: the list reads no speed when the finger lets go.
+    assert all(t[1:3] == (195, 253) for t in app.touches[-7:]), app.touches[-8:]
+    one = ddp_in(android_dir, "scroll", "up")
+    assert re.fullmatch(r"scroll up; .+\n", one.stdout) and "nothing changed" not in one.stdout, one.stdout + one.stderr
+    end = ddp_in(android_dir, "scroll", "down", "--to", "Nowhere")
+    assert end.returncode == 1 and re.search(r"no 'Nowhere' after \d+ scrolls down: the last one moved nothing", end.stderr) and \
+        "next: ddp scroll up --to 'Nowhere', or ddp tree -i" in end.stderr, end.stderr
+    app.feed, app.feed_offset = False, 0
+    ios_scroll = ddp_in(directory, "scroll", "down")
+    assert ios_scroll.returncode == 1 and "scroll with the iOS library is not checked yet" in ios_scroll.stderr, ios_scroll.stderr
     # source: the app's own calls innermost first, library calls counted; no source information is said, not guessed.
     assert ddp_in(android_dir, "source", "button").stdout == ("button: called from\n  Button  Cart.kt:57\n  CartRow  Cart.kt:42\n"
         "  (1 call inside androidx libraries: --full)\nmodifiers: padding(all=8) > GlowElement\n")
