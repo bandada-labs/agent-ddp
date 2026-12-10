@@ -208,7 +208,7 @@ fn idle_gradle_daemons() -> Vec<GradleDaemon> {
 }
 
 /// The emulator's own watchdog line when one of its threads stops answering for seconds.
-const HUNG_THREAD: &str = "detected a hanging thread";
+pub const HUNG_THREAD: &str = "detected a hanging thread";
 
 /// For an emulator that ended or froze after its log said a thread hung: the host's memory as the machine gives it
 /// now, so the reader can see a host short of memory. Empty when the log says no such thing or /proc cannot be read.

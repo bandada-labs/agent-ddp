@@ -1176,6 +1176,14 @@ with tempfile.TemporaryDirectory() as directory:
     # launch says when another app's activity is resumed over the app it started.
     launched = ddp_in(directory, "launch", "runner-fake", "--app", "other", "--platform", "android", "--session", "launched", env=host)
     assert launched.stdout.startswith("launched other on android runner-fake; in front: com.android.permissioncontroller, not other\n"), launched.stdout + launched.stderr
+    # background without --app takes the session's app: with another in front it would leave the wrong one there.
+    homes = adb_log.read_text().count("KEYCODE_HOME")
+    away = ddp_in(directory, "background", "--session", "front", "--for", "10ms", env=host)
+    assert away.returncode == 1 and "com.android.permissioncontroller is in front, not other (this folder's session)" in away.stderr \
+        and "--app com.android.permissioncontroller, or --app other" in away.stderr \
+        and adb_log.read_text().count("KEYCODE_HOME") == homes, away.stdout + away.stderr
+    named = ddp_in(directory, "background", "--session", "front", "--app", "other", "--for", "10ms", env=host)
+    assert named.stdout.startswith("other was in the background for 10ms and is back"), named.stdout + named.stderr
     listed = ddp_in(directory, "devices", env=host)
     # A device a session names also says what it draws with, so an emulator that fell back to software shows.
     assert "android runner-fake: device; draws with Google SwiftShader (software, not the graphics card); session " in listed.stdout \

@@ -489,13 +489,16 @@ pub fn android_in_front(device: &str, app: &str) -> bool {
 /// `; in front: <package>, not <app>` when another app's activity is resumed over the app (a USB install or a
 /// permission dialog); empty when the app is in front or the device does not say.
 pub fn android_front_note(device: &str, app: &str) -> String {
-    let Ok(adb) = adb_path() else { return String::new() };
+    android_other_in_front(device, app).map(|front| format!("; in front: {front}, not {app}")).unwrap_or_default()
+}
+
+/// The package whose activity Android has resumed when it is not the app's; None when the app is in front or the
+/// device does not say.
+pub fn android_other_in_front(device: &str, app: &str) -> Option<String> {
+    let adb = adb_path().ok()?;
     let activities = capture(&adb, &["-s", device, "shell", "dumpsys", "activity", "activities"]).stdout;
     let resumed = resumed_apps(&activities);
-    match resumed.first() {
-        Some(front) if !resumed.contains(&app) => format!("; in front: {front}, not {app}"),
-        _ => String::new(),
-    }
+    resumed.first().filter(|_| !resumed.contains(&app)).map(|front| front.to_string())
 }
 
 /// When the app is not in front, starts it or brings it there (never a restart), since the checks after read its

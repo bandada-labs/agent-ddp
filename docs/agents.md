@@ -340,7 +340,7 @@ Every refused `up` adds one line to `~/.ddp/up-refused.log`: the UTC time, the o
 
 `push payload.json` delivers a push to the app on the simulator as APNs would (`simctl push`). iOS refuses it while the app has no notification permission (`not_authorized`); a `.provisional` request is granted without a dialog. Android has no local way to deliver an FCM push, so ddp refuses and points to running the app's handler as an app command. `job <id>` runs one of the app's scheduled jobs now on Android (`cmd jobscheduler run -f`, WorkManager included); iOS runs a background task early only from the debugger, so ddp refuses and gives the debugger line.
 
-`back` is Android's Back key, or on iOS the edge swipe UIKit turns into back (a real finger from the screen's very edge; a screen with no back gesture does not move). `background --for 2s` leaves the app the way a person does (Home on Android, another app on iOS) and brings it back; the libraries write `background` and `foreground` into History from the platform's own notifications, so `ddp history` shows what the app did meanwhile.
+`back` is Android's Back key, or on iOS the edge swipe UIKit turns into back (a real finger from the screen's very edge; a screen with no back gesture does not move). `background --for 2s` leaves the app the way a person does (Home on Android, another app on iOS) and brings it back; the libraries write `background` and `foreground` into History from the platform's own notifications, so `ddp history` shows what the app did meanwhile. Without `--app` it takes the session's app; on Android, when another app is in front it refuses and names both (`not_in_front`), since sending the session's app away and back would leave the wrong one in front.
 
 ### memory
 

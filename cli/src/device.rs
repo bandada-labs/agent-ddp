@@ -2069,6 +2069,17 @@ pub fn background(args: &mut Args) -> Result<i32> {
     let Some(app) = app else { fail!("no app", "missing_option", "pass --app, or ddp connect first") };
     let ms = args.duration.as_deref().map(parse_ms).transpose()?.unwrap_or(2000.0);
     let ios = platform == "ios";
+    // Without --app the app is the session's: when another one is in front, sending the session's away and back
+    // would leave the wrong app in front (mb-9qbkf).
+    if args.app.is_none() && !ios {
+        if let Some(front) = crate::tools::android_other_in_front(&device, &app) {
+            fail!(
+                format!("{front} is in front, not {app} (this folder's session)"),
+                "not_in_front",
+                format!("ddp background --device {device} --app {front}, or --app {app} for the session's app")
+            );
+        }
+    }
     // iOS: opening another app sends this one to the background; launching it again without terminating brings it back.
     let away = if ios {
         capture("xcrun", &["simctl", "launch", &device, "com.apple.Preferences"])

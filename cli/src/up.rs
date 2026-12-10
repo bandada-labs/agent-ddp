@@ -936,18 +936,27 @@ fn emulator_log(port: u16) -> PathBuf {
     ctx().dir.join(format!("emulator-{port}.log"))
 }
 
-/// The last lines the emulator wrote, for a boot that failed.
 /// Whether the emulator's log says its OpenGL context on the host was lost: the X server's error, then EGL's.
 fn lost_gl_context(device: &Value) -> bool {
     let log = device["log"].as_str().and_then(|log| std::fs::read_to_string(log).ok()).unwrap_or_default();
     ["GLXBadContextTag", "eglMakeCurrent failed"].iter().any(|line| log.contains(line))
 }
 
+/// The last lines the emulator wrote, for a boot that failed or an emulator that died.
 fn last_words(log_file: &Path) -> String {
+    last_words_of(&std::fs::read_to_string(log_file).unwrap_or_default())
+}
+
+/// Its last five lines, and above them the last watchdog line when they do not hold it: a dying emulator keeps writing
+/// INFO lines after the one that says a thread hung (mb-9qbkf). Not every ERROR line: a sound boot writes some too
+/// ('stop: Not implemented').
+fn last_words_of(text: &str) -> String {
     const LINES: usize = 5;
-    let text = std::fs::read_to_string(log_file).unwrap_or_default();
     let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
-    lines[lines.len().saturating_sub(LINES)..].iter().map(|line| format!("\n  {line}")).collect()
+    let tail = &lines[lines.len().saturating_sub(LINES)..];
+    let hang = lines.iter().rev().find(|line| line.contains(crate::memory::HUNG_THREAD));
+    let hang = hang.filter(|hang| !tail.contains(hang)).map(|hang| format!("\n  {hang}\n  ...")).unwrap_or_default();
+    hang + &tail.iter().map(|line| format!("\n  {line}")).collect::<String>()
 }
 
 /// Waits until Android says it booted. An emulator that ended, or that did not boot in time, is not left behind:
@@ -1629,6 +1638,24 @@ mod tests {
         let phone = "GLES: Qualcomm, Adreno (TM) 610, OpenGL ES 3.2 V@0502.0\n";
         assert_eq!(renderer_in(phone).as_deref(), Some("Adreno (TM) 610"));
         assert_eq!(drawn_with("Adreno (TM) 610"), "draws with Adreno (TM) 610");
+    }
+
+    #[test]
+    fn the_last_words_keep_a_hang_above_the_teardown() {
+        let teardown = "INFO | a\nINFO | b\nINFO | c\nINFO | d\nINFO | e\n";
+        let log = format!("ERROR | stop: Not implemented\nERROR | detected a hanging thread 'QEMU2 CPU0 thread'. No response for 15506 ms\n{teardown}");
+        assert_eq!(
+            last_words_of(&log),
+            "\n  ERROR | detected a hanging thread 'QEMU2 CPU0 thread'. No response for 15506 ms\n  ...\n  INFO | a\n  INFO | b\n  INFO | c\n  INFO | d\n  INFO | e"
+        );
+        assert_eq!(
+            last_words_of(&format!("ERROR | stop: Not implemented\n{teardown}")),
+            "\n  INFO | a\n  INFO | b\n  INFO | c\n  INFO | d\n  INFO | e"
+        );
+        assert_eq!(
+            last_words_of("INFO | x\nERROR | detected a hanging thread 'y'\n"),
+            "\n  INFO | x\n  ERROR | detected a hanging thread 'y'"
+        );
     }
 
     #[test]
