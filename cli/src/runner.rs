@@ -1587,6 +1587,7 @@ pub fn ios_hook_steps(device: &str) -> Vec<(bool, String, String)> {
                 crate::device::tcc_answers(device),
                 "typing ñ, é or an emoji, and permission grant paste,",
             ),
+            step(crate::ios_slim::HOOK, crate::up::launchd_overrides_answer(device), "ddp up's one-boot slim,"),
         ],
         Err(failure) => vec![step("simulator.hid", Err(failure), "everything without the library")],
     }

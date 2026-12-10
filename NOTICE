@@ -1,0 +1,5 @@
+agent-ddp includes code from other projects:
+
+simslim (https://github.com/MobAI-App/simslim), MIT License, Copyright (c) 2026 Interlap.
+The iOS slim service table and the launchd overrides store in cli/src/ios_slim.rs are ported from its profiles.go and
+disabled_store.go (commit 364ace3). The license text is at the top of that file.

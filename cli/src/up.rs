@@ -5,11 +5,13 @@
 //! the base's quickboot snapshot, or on the graphics card a snapshot of its own per renderer, made on first use.
 //! Only devices listed in `.ddp/devices.json` are ever shut down or deleted by `ddp down`.
 use crate::args::Args;
+use crate::ios_slim;
 use crate::live;
 use crate::py;
 use crate::state::{adb_path, capture, ctx, failure, now_ms, read_json, write_file, Failure, Result};
 use crate::{fail, say};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -124,10 +126,8 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if args.port.is_some() && platform == "ios" {
         fail!("--port is for the Android emulator: a simulator has no port", "bad_option", "ddp up --platform ios");
     }
-    if (args.slim || args.full || args.keep.is_some()) && platform == "ios" {
-        fail!("--slim, --full and --keep are for the Android emulator for now", "bad_option", "ddp up --platform ios");
-    }
-    // Slim is the default (owner, 2026-12-09): an idle emulator with the apps on took three times the CPU.
+    // Slim is the default (owner, 2026-12-09): an idle emulator with the apps on took three times the CPU, and an
+    // iOS simulator with its background services on takes about four times the memory (simslim).
     let slim = !args.full;
     if args.wait_network && platform == "ios" {
         fail!(
@@ -140,7 +140,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
         fail!("--hwui is for Android: debug.hwui.renderer is its property", "bad_option", "ddp up --platform ios");
     }
     let mut device = if platform == "ios" {
-        up_ios(base.as_deref())?
+        up_ios(base.as_deref(), slim.then_some(args.keep.as_deref()))?
     } else {
         let asked = Asked {
             base: base.as_deref().unwrap_or(ANDROID_BASE),
@@ -177,7 +177,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if args.clean {
         device["clean"] = json!(true);
     }
-    if slim && platform == "android" {
+    if slim {
         device["slim"] = json!(true);
     }
     if args.wait_network {
@@ -230,7 +230,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
 fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
     if json {
         let mut answer = json!({"platform": device["platform"], "device": device["device"], "seconds": seconds});
-        for key in ["boot", "renderer", "hwui", "port", "off", "network"] {
+        for key in ["boot", "renderer", "hwui", "port", "off", "services_off", "services_slim", "slim_by", "network"] {
             if !device[key].is_null() {
                 answer[key] = device[key].clone();
             }
@@ -248,6 +248,11 @@ fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
         .as_array()
         .map(|off| format!("; {} built-in apps off (--full keeps them on)", off.len()))
         .unwrap_or_default();
+    let services = match (device["services_off"].as_u64(), device["services_slim"].as_u64()) {
+        (Some(off), Some(slim)) if off == slim => format!("; {off} background services off (--full keeps them on)"),
+        (Some(off), Some(slim)) => format!("; {off} of {slim} background services off (launchd kept the rest on)"),
+        _ => device["slim_skipped"].as_str().map(|why| format!("; not slim: {why}")).unwrap_or_default(),
+    };
     let network = match (device["network"].as_f64(), device["network"].as_str()) {
         (Some(waited), _) => format!("; waited {}s for the network", py::float(waited)),
         (_, Some("up")) => "; network up".to_string(),
@@ -255,7 +260,7 @@ fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
         _ => String::new(),
     };
     format!(
-        "up {} {} in {seconds:.1}s{how}{draws}{hwui}{off}{network}",
+        "up {} {} in {seconds:.1}s{how}{draws}{hwui}{off}{services}{network}",
         py::str(&device["platform"]),
         py::str(&device["device"])
     )
@@ -297,6 +302,8 @@ pub fn down(args: &mut Args) -> Result<i32> {
             if deleted.code != 0 && !deleted.stderr.contains("Invalid device") {
                 fail!(format!("simctl delete failed: {}", deleted.stderr.trim()), "command_failed");
             }
+            // launchd_sim keeps the overrides on the host, keyed by this clone's UDID: gone with the clone.
+            let _ = std::fs::remove_dir_all(ios_slim::store_dir(&id));
         } else {
             // Read-only: the emulator saves nothing back to the base AVD.
             capture_within(&adb_path()?, &["-s", &id, "emu", "kill"], ADB_PATIENCE);
@@ -354,7 +361,17 @@ fn seconds(since: Instant) -> String {
 
 // iOS
 
-fn up_ios(base_name: Option<&str>) -> Result<Value> {
+/// `slim` holds what `--keep` named (categories or launchd labels of `ios_slim::CATEGORIES`) when the clone boots slim.
+fn up_ios(base_name: Option<&str>, slim: Option<Option<&str>>) -> Result<Value> {
+    let wanted_off = match slim.map(ios_slim::wanted_off) {
+        Some(Err(unknown)) => fail!(
+            format!("--keep: {} is neither a category nor a service of the slim table", unknown.join(", ")),
+            "bad_option",
+            ios_slim::categories_text()
+        ),
+        Some(Ok(wanted)) => Some(wanted),
+        None => None,
+    };
     if !cfg!(target_os = "macos") {
         fail!(
             "iOS simulators run on a Mac only: ddp up --platform ios has to run there",
@@ -385,12 +402,114 @@ fn up_ios(base_name: Option<&str>) -> Result<Value> {
     if cloned.code != 0 || id.is_empty() {
         fail!(format!("simctl clone failed: {}", cloned.stderr.trim()), "command_failed");
     }
-    let device = json!({"platform": "ios", "device": id, "name": name, "base": base_name});
-    if let Err(reason) = boot_ios(&id) {
+    let mut device = json!({"platform": "ios", "device": id, "name": name, "base": base_name});
+    // The base stays stock; only the clone is slimmed, before its first boot, so a change of --keep costs no base.
+    let runtime = wanted_off.as_ref().map(|_| runtime_of(&id).as_deref().and_then(ios_slim::runtime_version));
+    let persists = runtime.flatten().is_some_and(ios_slim::persists_overrides);
+    if let (Some(wanted), true) = (&wanted_off, persists) {
+        if let Err(error) = ios_slim::write_store(&id, wanted) {
+            crate::warn!(
+                "ddp: {}: could not write the clone's overrides ({error}); slimming it after the boot",
+                ios_slim::HOOK
+            );
+        }
+    }
+    let booted = boot_ios(&id).and_then(|()| match &wanted_off {
+        Some(wanted) if persists => slim_booted_ios(&id, wanted).map(|(off, by)| {
+            device["services_off"] = json!(off);
+            device["services_slim"] = json!(wanted.len());
+            device["slim_by"] = json!(by);
+        }),
+        Some(_) => {
+            let version = runtime.flatten().map(|(major, minor)| format!("iOS {major}.{minor}"));
+            let why = format!(
+                "{} keeps launchd overrides only until the next boot; slim needs iOS 18.5 or newer",
+                version.unwrap_or_else(|| "this runtime".into())
+            );
+            device["slim_skipped"] = json!(why);
+            Ok(())
+        }
+        None => Ok(()),
+    });
+    if let Err(reason) = booted {
+        capture("xcrun", &["simctl", "shutdown", &id]);
         capture("xcrun", &["simctl", "delete", &id]);
+        let _ = std::fs::remove_dir_all(ios_slim::store_dir(&id));
         return Err(reason);
     }
     Ok(device)
+}
+
+/// How many of `wanted` launchd holds disabled on the booted clone, read back from it, and how they got there. When
+/// the runtime ignored the overrides written before the boot, each missing one goes through launchctl and the clone
+/// boots once more, so the services that already started stop.
+fn slim_booted_ios(id: &str, wanted: &BTreeSet<&str>) -> Result<(usize, &'static str)> {
+    let disabled = launchd_disabled(id)?;
+    let missing: Vec<&str> = wanted.iter().copied().filter(|label| !disabled.contains(*label)).collect();
+    if missing.is_empty() {
+        return Ok((wanted.len(), "overrides"));
+    }
+    crate::warn!(
+        "ddp: {}: launchd did not take {} of {} overrides written before the boot; turning them off with launchctl and booting again",
+        ios_slim::HOOK,
+        missing.len(),
+        wanted.len()
+    );
+    for label in &missing {
+        capture("xcrun", &["simctl", "spawn", id, "launchctl", "disable", &format!("system/{label}")]);
+    }
+    capture("xcrun", &["simctl", "shutdown", id]);
+    boot_ios(id)?;
+    let disabled = launchd_disabled(id)?;
+    Ok((wanted.iter().filter(|label| disabled.contains(**label)).count(), "launchctl"))
+}
+
+/// `ddp doctor`: the overrides file of a booted simulator says what launchd holds. A simulator that never had a
+/// service turned off has no file, and that is an answer too.
+pub fn launchd_overrides_answer(udid: &str) -> Result<()> {
+    let Some(stored) = ios_slim::store_disabled(udid) else { return Ok(()) };
+    let disabled = launchd_disabled(udid)?;
+    let missing = stored.iter().filter(|label| !disabled.contains(*label)).count();
+    if missing > 0 {
+        fail!(
+            format!(
+                "{}: launchd does not hold {missing} of the {} services the file has off",
+                ios_slim::HOOK,
+                stored.len()
+            ),
+            "hook_failed",
+            format!("ddp doctor {udid}")
+        );
+    }
+    Ok(())
+}
+
+/// The labels `launchctl print-disabled system` shows off. Right after a boot launchd_sim refuses spawns for a few
+/// seconds ("Domain is tearing down"), so a failed read is tried again before it counts.
+fn launchd_disabled(id: &str) -> Result<BTreeSet<String>> {
+    let read = || capture("xcrun", &["simctl", "spawn", id, "launchctl", "print-disabled", "system"]);
+    let mut output = read();
+    for wait in [1, 2, 4, 8] {
+        if output.code == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(wait));
+        output = read();
+    }
+    if output.code != 0 {
+        fail!(format!("launchctl print-disabled failed on {id}: {}", output.stderr.trim()), "command_failed");
+    }
+    Ok(ios_slim::parse_disabled(&output.stdout))
+}
+
+/// The runtime identifier `simctl list` files the simulator under (com.apple.CoreSimulator.SimRuntime.iOS-26-0).
+fn runtime_of(id: &str) -> Option<String> {
+    let listed: Value = serde_json::from_str(&capture("xcrun", &["simctl", "list", "devices", "-j"]).stdout).ok()?;
+    listed["devices"]
+        .as_object()?
+        .iter()
+        .find(|(_, list)| list.as_array().is_some_and(|devices| devices.iter().any(|d| d["udid"] == id)))
+        .map(|(runtime, _)| runtime.clone())
 }
 
 /// (udid, state) of the simulator with that name.
@@ -1613,6 +1732,24 @@ mod tests {
         let slim = json!({"platform": "android", "device": "emulator-5554", "boot": "cold", "off": ["a.b", "c.d"]});
         assert!(up_answer(&slim, 3.8, false).ends_with("(cold boot); 2 built-in apps off (--full keeps them on)"));
         assert_eq!(serde_json::from_str::<Value>(&up_answer(&slim, 3.8, true)).unwrap()["off"], json!(["a.b", "c.d"]));
+    }
+
+    #[test]
+    fn up_on_ios_says_how_many_services_launchd_holds_off_and_why_a_runtime_stays_stock() {
+        let all = json!({"platform": "ios", "device": "A-1", "services_off": 173, "services_slim": 173});
+        assert_eq!(
+            up_answer(&all, 20.0, false),
+            "up ios A-1 in 20.0s; 173 background services off (--full keeps them on)"
+        );
+        let part = json!({"platform": "ios", "device": "A-1", "services_off": 170, "services_slim": 173});
+        assert!(
+            up_answer(&part, 20.0, false).ends_with("; 170 of 173 background services off (launchd kept the rest on)")
+        );
+        assert_eq!(serde_json::from_str::<Value>(&up_answer(&part, 20.0, true)).unwrap()["services_off"], 170);
+        let old = json!({"platform": "ios", "device": "A-1", "slim_skipped": "iOS 18.3 keeps launchd overrides only until the next boot; slim needs iOS 18.5 or newer"});
+        assert!(up_answer(&old, 20.0, false).ends_with(
+            "; not slim: iOS 18.3 keeps launchd overrides only until the next boot; slim needs iOS 18.5 or newer"
+        ));
     }
 
     #[cfg(unix)]

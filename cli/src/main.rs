@@ -8,6 +8,7 @@ mod history;
 mod hit;
 mod inspect;
 mod install;
+mod ios_slim;
 mod lease;
 mod live;
 mod memory;

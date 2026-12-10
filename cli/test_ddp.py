@@ -1361,9 +1361,13 @@ with tempfile.TemporaryDirectory() as directory:
     # --gpu is the Android emulator's: a simulator has no such choice.
     ios_gpu = ddp_in(directory, "up", "--platform", "ios", "--gpu", "host", env=up_home)
     assert ios_gpu.returncode == 1 and "--gpu is for the Android emulator" in ios_gpu.stderr, ios_gpu.stderr
-    # Slim is the Android default; --full opts out, and neither choice means anything on a simulator yet.
+    # Slim is the default on both; --full opts out. On iOS --keep names categories or launchd labels of the table,
+    # checked before anything else, so an unknown one is refused anywhere with the table to choose from.
+    ios_keep = ddp_in(directory, "up", "--platform", "ios", "--keep", "store,nothing", env=up_home)
+    assert ios_keep.returncode == 1 and "--keep: nothing is neither a category nor a service" in ios_keep.stderr, ios_keep.stderr
+    assert "store (App Store, Push & Media, about 80 MB): Remote push notifications" in ios_keep.stderr, ios_keep.stderr
     ios_full = ddp_in(directory, "up", "--platform", "ios", "--full", env=up_home)
-    assert ios_full.returncode == 1 and "--slim, --full and --keep are for the Android emulator" in ios_full.stderr, ios_full.stderr
+    assert ios_full.returncode == 1 and "iOS simulators run on a Mac only" in ios_full.stderr, ios_full.stderr
     both = ddp_in(directory, "up", "--platform", "android", "--full", "--slim", env=up_home)
     assert both.returncode != 0 and "cannot be used with" in both.stderr, both.stderr
     # A lease: one owner per device. It names the device's boot, so another owner's command for the device is refused

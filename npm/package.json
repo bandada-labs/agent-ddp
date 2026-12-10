@@ -41,7 +41,8 @@
     "ddp": "bin/ddp.js"
   },
   "files": [
-    "bin"
+    "bin",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=18"

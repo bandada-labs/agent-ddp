@@ -92,5 +92,5 @@ jobs:
       - name: Publish to npm
         run: |
           cp bin/ddp-* npm/bin/ && chmod +x npm/bin/ddp-*
-          cp README.md LICENSE npm/
+          cp README.md LICENSE NOTICE npm/
           cd npm && npm publish --access public --provenance

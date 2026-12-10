@@ -43,9 +43,7 @@ pub struct Args {
     pub min_free: Option<String>,
     /// `up --clean`: end the idle Gradle daemons when memory is short, then look again.
     pub clean: bool,
-    /// `up --slim`: asked for by name. Android turns the built-in apps off unless `up --full`.
-    pub slim: bool,
-    /// `up --keep`: the built-in apps slim leaves on, comma separated.
+    /// `up --keep`: what slim leaves on, comma separated (Android apps, iOS categories or launchd labels).
     pub keep: Option<String>,
     /// `up --wait-network`: return only once the emulator's guest has a network address of its own.
     pub wait_network: bool,
@@ -235,9 +233,9 @@ pub fn parser() -> Command {
             .arg(opt("hwui", "Android: what the apps in the guest draw with (the property debug.hwui.renderer), set after the boot").value_parser(["skiagl", "skiavk"]))
             .arg(opt("min-free", "Android, Linux: refuse to boot with less memory available than this, in GB (default: the AVD's RAM + 2; 0 for no bar, and no stall bar either)"))
             .arg(flag("clean", "Android, Linux: when memory is short, end the Gradle daemons Gradle marked idle (as ddp clean does) and look again; kept for a restart"))
-            .arg(flag("slim", "Android: the default, kept for callers that pass it: the emulator's built-in apps are turned off after the boot"))
-            .arg(flag("full", "Android: keep the emulator's built-in apps on (search, assistant, messages, Chrome, the dialer...); by default they are turned off after the boot, so their background work does not take CPU from the tests").conflicts_with("slim"))
-            .arg(opt("keep", "Android: built-in apps to leave on, comma separated (com.android.chrome for a test that opens a link)").conflicts_with("full"))
+            .arg(flag("slim", "the default, kept for callers that pass it: Android turns the built-in apps off after the boot, iOS the background services from the first boot"))
+            .arg(flag("full", "keep the device stock. Android: the built-in apps stay on (search, assistant, messages, Chrome, the dialer...); by default they are turned off after the boot, so their background work does not take CPU from the tests. iOS: about 175 background services stay on (Siri, widgets, iCloud, Spotlight...); by default they are off from the first boot (simslim measured 4.0 GB down to 0.9 GB per simulator)").conflicts_with("slim"))
+            .arg(opt("keep", "what slim leaves on, comma separated. Android: built-in apps (com.android.chrome for a test that opens a link). iOS: categories (push and StoreKit are in store, universal links in web) or launchd labels (com.apple.apsd)").conflicts_with("full"))
             .arg(flag("wait-network", "Android: return only once the guest has a network address of its own (from the snapshot it comes 7 to 15 s after the boot), up to 30 s; kept for a restart"))
             .arg(opt("port", "Android: the emulator's console port, even, 5554 to 5682 (default: the first free one from 5560)")
                 .value_parser(clap::value_parser!(u16))))
@@ -580,7 +578,6 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         rerun_failed: boolean(m, "rerun-failed"),
         min_free: string(m, "min-free"),
         clean: command == "up" && boolean(m, "clean"),
-        slim: command == "up" && boolean(m, "slim"),
         keep: if command == "up" { string(m, "keep") } else { None },
         wait_network: command == "up" && boolean(m, "wait-network"),
         port: number::<u16>(m, "port"),
