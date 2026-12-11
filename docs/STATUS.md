@@ -34,7 +34,7 @@ A small library inside a Debug build of an iOS or Android app serves what the ap
 
 ## Next
 
-Not released yet, local commits after 0.6.4 (0.7.0): `ddp wait` ends by its `--timeout`, counted from the command's start; `ddp up` refuses a `--base` that does not exist (`unknown_base`) and a `--port` listed in `~/.ddp/kept-ports` (`port_kept`), and adds a line to `~/.ddp/up-refused.log` for every refusal; `ddp toggle <element> on|off` confirmed by the state the app reports (checked live on the iOS 27.0 simulator and an Android emulator). Checked on Linux with unit tests and `test_ddp.py`; in use as a beta on one machine.
+Not released yet, local commits after 0.6.4 (0.7.0): `ddp wait` ends by its `--timeout`, counted from the command's start; `ddp up` refuses a `--base` that does not exist (`unknown_base`) and a `--port` listed in `~/.ddp/kept-ports` (`port_kept`), and adds a line to `~/.ddp/up-refused.log` for every refusal; `ddp toggle <element> on|off` confirmed by the state the app reports; `ddp clock` for an iOS simulator app's wall clock (iOS 27.0 simulator) (checked live on the iOS 27.0 simulator and an Android emulator). Checked on Linux with unit tests and `test_ddp.py`; in use as a beta on one machine.
 
 0. After 0.5.0: the hook matrix on older versions (API 26 to 28, iOS 17 and 18) once the images can be downloaded, and a physical iPhone when there is a test device.
 1. The control endpoint in the library (ADR 0008, which replaced the CDP plan of ADR 0007). Seven phases, in order:

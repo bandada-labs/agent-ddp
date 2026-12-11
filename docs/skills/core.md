@@ -55,6 +55,7 @@ ddp media                        # players on screen: state, position, duration,
 ddp animations                   # iOS: Core Animation animations, by the view's id when it has one
 ddp eval spinner layer.speed --set 0   # iOS: hold that one layer's animation (spinner = an id from `animations`)
 ddp time pause                   # hold the whole app's clock; then `time step 3`, `rate 0.1`, `seek 500ms`, `resume`
+ddp clock travel +1d             # iOS simulator: the date the app reads (after ddp launch --clock); freeze, scale 60, reset
 ddp eval @e3 layer.cornerRadius --set 12   # iOS: try a style live, read back from UIKit
 
 # The person and the device

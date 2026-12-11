@@ -71,6 +71,7 @@ Coordinates are window coordinates in the platform's unit, the same as in frames
 | `time.step` | `frames` (1 if none) | Paused only |
 | `time.rate` | `rate`: factor, 0 or more | |
 | `time.seek` | `ms` from the pause point | Paused only |
+| `clock.read` | | `now`: the wall time the app reads, Unix seconds. `revision`: the clock state it follows, when ddp's clock library is in the app (`ddp launch --clock`); absent otherwise. iOS only |
 | `history.files` | | `files`: the flight recorder's files, oldest first, the open one included |
 | `history.read` | `file` | `data`: the file's bytes in base64, gzipped when the name ends in `.gz`. See History below |
 | `log.watch`, `log.unwatch` | | The last 100 lines, then each new one, as `log.entry` events: `{t, level, tag, text}`, and on iOS `subsystem` and `sender` (the library that wrote it) when the line has them. `t` is ms since 1970, `level` debug, info, warn or error, `tag` the logcat tag or the os_log category. iOS reads os_log, Logger and NSLog once a second (not `print`), without the lines the library itself causes (`com.apple.network` from its connections, `com.apple.Accessibility` from the accessibility tree it turns on); Android reads `logcat --pid` |
