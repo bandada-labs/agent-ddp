@@ -754,6 +754,11 @@ with tempfile.TemporaryDirectory() as directory:
     assert "tapped locked at (50, 75)" in ddp_in(directory, "tap", "locked", "--force").stdout
     # An element with an id is named by its label too, when no other element has that label.
     assert "tapped Locked at (50, 75)" in ddp_in(directory, "tap", "Locked", "--force").stdout
+    # A name no element has: the failure lists the close names on screen now, and taps nothing.
+    app.tapped_at = None
+    typo = ddp_in(directory, "tap", "butto")
+    assert typo.returncode == 1 and "no element 'butto' on screen; on screen now: 'button'" in typo.stderr and \
+        "ddp tree -i" in typo.stderr and app.tapped_at is None, typo.stderr
     intercepted = ddp_in(directory, "tap", "row")
     assert intercepted.returncode == 1 and \
         "row is taken first by a parent's BlockingLayout (onInterceptTouchEvent)" in intercepted.stderr, intercepted.stderr

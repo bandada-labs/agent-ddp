@@ -8,7 +8,7 @@ use crate::args::Args;
 use crate::device::{png_read, png_write, screenshot_png, target};
 use crate::inspect::{base64, SAME};
 use crate::live::{open, snapshot_live};
-use crate::model::{element_key, rect};
+use crate::model::{element_key, missing_element, rect};
 use crate::py;
 use crate::state::{self, failure, read_json, write_file, Result};
 use crate::{fail, say};
@@ -154,7 +154,7 @@ pub fn on_screen(keys: &[String]) -> Result<Vec<[f64; 4]>> {
         .iter()
         .map(|key| match frame.named(key) {
             Some(element) => Ok(element),
-            None => Err(failure(format!("no element '{key}' on screen"), "unknown_element", Some("ddp tree -i"))),
+            None => Err(missing_element(frame, key, "ddp tree -i")),
         })
         .collect::<Result<Vec<_>>>()?;
     let (scale, origin) = if session["platform"] == "ios" {
@@ -401,7 +401,7 @@ fn element_pixels(session: &Value, key: &str, ignore: &[String]) -> Result<Piece
     let frame = recording.frames.last().unwrap();
     let place = |key: &str| match frame.named(key) {
         Some(element) => Ok(rect(&element["frame"])),
-        None => Err(failure(format!("no element '{key}' on screen"), "unknown_element", Some("ddp tree -i"))),
+        None => Err(missing_element(frame, key, "ddp tree -i")),
     };
     let element_frame = place(key)?;
     let ignored = ignore.iter().map(|key| place(key)).collect::<Result<Vec<_>>>()?;

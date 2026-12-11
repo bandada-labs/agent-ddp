@@ -3,7 +3,7 @@
 use crate::args::Args;
 use crate::device::touch;
 use crate::live::{open, require_session, snapshot_live, snapshot_messages};
-use crate::model::{element_key, element_state, from_lines, rect, Frame};
+use crate::model::{element_key, element_state, from_lines, missing_element, rect, Frame};
 use crate::py::{self, f, truthy};
 use crate::state::{failure, Result};
 use crate::{fail, say};
@@ -43,7 +43,7 @@ pub fn tap(args: &mut Args) -> Result<i32> {
     let started = Instant::now();
     let before = snapshot_live(&session)?;
     let Some(element) = before.frames.last().unwrap().named(&key).cloned() else {
-        fail!(format!("no element '{key}' on screen"), "unknown_element", "ddp tree -i");
+        return Err(missing_element(before.frames.last().unwrap(), &key, "ddp tree -i"));
     };
     let mut control = open(&session)?;
     if args.force {
@@ -552,7 +552,7 @@ pub fn scroll(args: &Args, session: &Value) -> Result<i32> {
         match &within {
             Some(within) => match frame.named(within) {
                 Some(element) => Ok(rect(&element["frame"])),
-                None => fail!(format!("no element '{within}' on screen"), "unknown_element", "ddp tree -i"),
+                None => Err(missing_element(frame, within, "ddp tree -i")),
             },
             None => Ok([0.0, 0.0, window.0, window.1]),
         }
@@ -665,7 +665,7 @@ pub fn highlight(args: &mut Args) -> Result<i32> {
     let key = args.id.clone().unwrap_or_default();
     let recording = snapshot_live(&session)?;
     let Some(element) = recording.frames.last().unwrap().named(&key).cloned() else {
-        fail!(format!("no element '{key}' on screen"), "unknown_element", "ddp tree -i");
+        return Err(missing_element(recording.frames.last().unwrap(), &key, "ddp tree -i"));
     };
     let ms = args.duration.as_deref().map(crate::state::parse_ms).transpose()?.unwrap_or(3000.0);
     open(&session)?.call("screen.highlight", json!({"rect": element["frame"], "ms": ms}))?;
@@ -687,7 +687,7 @@ fn place(frame: &Frame, text: &str) -> Result<(f64, f64)> {
         return Ok(point);
     }
     let Some(element) = frame.named(text) else {
-        fail!(format!("no element '{text}' on screen"), "unknown_element", "ddp tree -i, or give x,y");
+        return Err(missing_element(frame, text, "ddp tree -i, or give x,y"));
     };
     let [x, y, w, h] = rect(&element["frame"]);
     Ok((x + w / 2.0, y + h / 2.0))

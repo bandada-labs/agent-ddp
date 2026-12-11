@@ -1231,7 +1231,7 @@ fn label_in_library(key: &str) -> Result<String> {
     let session = crate::live::require_session()?;
     let recording = crate::live::snapshot_live(&session)?;
     let Some(element) = recording.frames.last().unwrap().named(key).cloned() else {
-        fail!(format!("no element '{key}' on screen"), "unknown_element", "ddp tree -i");
+        return Err(crate::model::missing_element(recording.frames.last().unwrap(), key, "ddp tree -i"));
     };
     // No label: its id, which a View's resource id is in both trees.
     Ok(element["label"].as_str().filter(|label| !label.is_empty()).unwrap_or(key).to_string())

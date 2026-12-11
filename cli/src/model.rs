@@ -54,6 +54,31 @@ impl Frame {
         }
     }
 
+    /// The keys of the elements on this frame whose key or label is close to `text`, closest first, at most
+    /// `MISSING_LISTED`. Only a list of what is there: none of them is taken to be the one asked for.
+    pub fn closest_keys(&self, text: &str) -> Vec<String> {
+        let wanted = normalize_label(text).to_lowercase();
+        let mut ranked: Vec<((u8, usize), String)> = Vec::new();
+        for element in self.elements() {
+            let key = element_key(element);
+            if ranked.iter().any(|(_, listed)| *listed == key) {
+                continue;
+            }
+            let label = element["label"].as_str().unwrap_or_default();
+            let best = [key.as_str(), label]
+                .into_iter()
+                .filter(|name| !name.is_empty())
+                .filter_map(|name| closeness(&wanted, &normalize_label(name).to_lowercase()))
+                .min();
+            if let Some(score) = best {
+                ranked.push((score, key));
+            }
+        }
+        // Stable: equal scores keep the screen's order.
+        ranked.sort_by_key(|(score, _)| *score);
+        ranked.into_iter().take(MISSING_LISTED).map(|(_, key)| key).collect()
+    }
+
     pub fn owned(&self, key: Option<&str>) -> Vec<&Value> {
         let nodes = self.nodes();
         self.by_owner
@@ -295,6 +320,59 @@ pub fn name_elements(frame: &mut Value) {
             }
         }
     }
+}
+
+/// How many close names a missing element's failure lists.
+const MISSING_LISTED: usize = 5;
+/// Labels longer than this are paragraphs: they count only when one name holds the other.
+const EDIT_DISTANCE_MAX_CHARS: usize = 64;
+
+/// The failure for a name no element on `frame` has, with the close names that are on it now.
+pub fn missing_element(frame: &Frame, text: &str, next: &str) -> crate::state::Failure {
+    let close = frame.closest_keys(text);
+    let message = if close.is_empty() {
+        format!("no element '{text}' on screen")
+    } else {
+        let listed: Vec<String> = close.iter().map(|key| format!("'{key}'")).collect();
+        format!("no element '{text}' on screen; on screen now: {}", listed.join(", "))
+    };
+    failure(message, "unknown_element", Some(next))
+}
+
+/// How close a name on screen is to the wanted one, both lowercased; lower is closer, None is not close.
+/// First the same name, then one inside the other, then a few typos apart.
+fn closeness(wanted: &str, name: &str) -> Option<(u8, usize)> {
+    let length_gap = wanted.chars().count().abs_diff(name.chars().count());
+    if wanted == name {
+        return Some((0, 0));
+    }
+    // A one- or two-letter name sits inside almost any label; it says nothing.
+    let shorter = wanted.chars().count().min(name.chars().count());
+    if shorter >= 3 && (name.contains(wanted) || wanted.contains(name)) {
+        return Some((1, length_gap));
+    }
+    if wanted.chars().count() > EDIT_DISTANCE_MAX_CHARS || name.chars().count() > EDIT_DISTANCE_MAX_CHARS {
+        return None;
+    }
+    let allowed = (wanted.chars().count() / 3).max(1);
+    let distance = edit_distance(wanted, name);
+    (distance <= allowed).then_some((2, distance))
+}
+
+/// Levenshtein distance by characters, one row at a time.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, a_char) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b_char) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if a_char == *b_char { diagonal } else { 1 + diagonal.min(above).min(row[j]) };
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 pub fn element_key(element: &Value) -> String {
@@ -591,8 +669,50 @@ pub fn warn_if_empty(recording: &Recording) {
 
 #[cfg(test)]
 mod tests {
-    use super::{matches, parse_where};
+    use super::{edit_distance, matches, missing_element, parse_where, Frame};
     use serde_json::json;
+
+    fn screen(elements: serde_json::Value) -> Frame {
+        Frame::from(json!({"t": 0, "elements": elements, "nodes": []}), 0.5)
+    }
+
+    #[test]
+    fn a_missing_element_lists_close_names_on_screen_now() {
+        let frame = screen(json!([
+            {"id": "saveButton", "label": "Save", "frame": [0, 0, 10, 10]},
+            {"label": "Save draft", "frame": [0, 20, 10, 10]},
+            {"label": "Cancel", "frame": [0, 40, 10, 10]},
+            {"label": "Sage", "frame": [0, 60, 10, 10]},
+        ]));
+        let missing = missing_element(&frame, "save", "ddp tree -i");
+        assert_eq!(missing.message, "no element 'save' on screen; on screen now: 'saveButton', 'Save draft', 'Sage'");
+        assert_eq!(missing.code, "unknown_element");
+        assert_eq!(missing.next.as_deref(), Some("ddp tree -i"));
+    }
+
+    #[test]
+    fn nothing_close_lists_nothing() {
+        let frame =
+            screen(json!([{"label": "Cancel", "frame": [0, 0, 10, 10]}, {"label": "a", "frame": [0, 20, 1, 1]}]));
+        assert_eq!(missing_element(&frame, "Profile", "ddp tree -i").message, "no element 'Profile' on screen");
+    }
+
+    #[test]
+    fn a_label_two_elements_share_lists_both() {
+        let frame = screen(json!([
+            {"id": "first", "label": "OK", "frame": [0, 0, 10, 10]},
+            {"id": "second", "label": "OK", "frame": [0, 20, 10, 10]},
+        ]));
+        assert!(frame.named("OK").is_none());
+        assert_eq!(frame.closest_keys("OK"), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn edit_distance_counts_characters() {
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("señal", "senal"), 1);
+    }
 
     fn holds(fields: serde_json::Value, clause: &str) -> crate::state::Result<bool> {
         matches(fields.as_object().unwrap(), &parse_where(clause)?)

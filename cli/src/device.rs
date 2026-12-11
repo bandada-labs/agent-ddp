@@ -139,7 +139,7 @@ fn element_center(session: &Value, id: &str) -> Result<(f64, f64)> {
     let recording = snapshot_live(session)?;
     let frame = recording.frames.last().unwrap();
     let Some(element) = frame.named(id) else {
-        fail!(format!("no element '{id}' on screen"), "unknown_element", "ddp tree -i");
+        return Err(crate::model::missing_element(frame, id, "ddp tree -i"));
     };
     let [x, y, w, h] = rect(&element["frame"]);
     Ok((x + w / 2.0, y + h / 2.0))

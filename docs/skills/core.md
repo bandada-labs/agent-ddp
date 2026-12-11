@@ -204,7 +204,7 @@ Every error ends with a `next:` line. The common ones:
 - `library_too_old`: the app has an agent-ddp library before 0.2.0. Update it to the version `ddp --version` prints.
 - `covered`, `disabled`, `untouchable`, `outside`, `intercepted` (from `tap`): a touch would not reach the element, or a parent would take it first. `ddp check tappable` shows every control; fix the app, or `tap --force` to touch anyway. `untouchable` with only an accessibility action (a Compose `semantics { onClick }`, a SwiftUI `allowsHitTesting(false)` button, an iOS `accessibilityAction`) is pressed by `ddp activate`.
 - `no_action` (from `activate`): the element has no click action in the accessibility tree; nothing was pressed. `refused` (iOS): the app said the press did nothing. `next:` is `ddp tap`, or for a disabled element `ddp tree` to wait until the app enables it. With the library, `activate` ends `no checks (done through the accessibility tree)`.
-- `no element 'x'`: the name is the accessibility id or test tag, or the label when there is none. Use `ddp find text <part of it>`.
+- `no element 'x'`: the name is the accessibility id or test tag, or the label when there is none. Use `ddp find text <part of it>`. When names on screen now are close to it, the message lists up to five of them, closest first; none is taken as the one meant.
 - A case `MISSING` with "the recording ends at ... before this case": record longer (`--for 5s`).
 - The action from `--then` shows up late: on a simulator a tap lands about 0.5 s after recording starts. Record 120 frames or more.
 - `unknown ref @e7`: refs come from the last `tree` or `find`. Run it again.
