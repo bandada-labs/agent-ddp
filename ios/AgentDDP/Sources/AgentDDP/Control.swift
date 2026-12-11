@@ -147,6 +147,7 @@ final class ControlSession {
         "screen.elements": { _ in ["elements": onMain { FrameCapture.visibleWindows().flatMap(AccessibilityReader.elements(in:)) }] },
         "screen.capture": { params in try Control.capture(params) },
         "app.hooks": { _ in ["hooks": Hooks.report()] },
+        "clock.read": { _ in WallClock.read() },
         "screen.pixels": { params in
             let rects = (params["rects"] as? [[Double]] ?? []).filter { $0.count == 4 }
                 .map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }

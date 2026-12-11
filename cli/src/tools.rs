@@ -85,6 +85,7 @@ const MCP_PROFILES: [(&str, &[&str]); 3] = [
             "watch",
             "eval",
             "time",
+            "clock",
             "net",
             "record",
             "logs",

@@ -104,6 +104,8 @@ pub struct Args {
     pub source: bool,
     pub force: bool,
     pub reset: bool,
+    /// `launch --clock`: start an iOS app with ddp's clock library, for `ddp clock`.
+    pub clock: bool,
     pub structure: bool,
     pub reference: Option<PathBuf>,
     pub masks: Vec<String>,
@@ -222,7 +224,8 @@ pub fn parser() -> Command {
             .arg(Arg::new("env").long("env").num_args(1).action(ArgAction::Append).value_name("KEY=VALUE")
                 .help("a value for the app: iOS environment variable, Android launch intent string extra; repeat for more"))
             .arg(Arg::new("arg").long("arg").num_args(1).action(ArgAction::Append).allow_hyphen_values(true).value_name("ARG")
-                .help("iOS: a launch argument, as an Xcode scheme passes it (--arg -SomeDefault --arg YES); repeat for more")))
+                .help("iOS: a launch argument, as an Xcode scheme passes it (--arg -SomeDefault --arg YES); repeat for more"))
+            .arg(flag("clock", "iOS simulator: start the app with ddp's clock library, so ddp clock can move its wall clock")))
         .subcommand(sub("disconnect", "forget the live session; on Android also stop ddp's runner, which holds UiAutomation")
             .arg(opt("device", "Android device whose runner to stop (default: the session's)")))
         .subcommand(sub("up", "a simulator or emulator of ddp's own, from a warm base; installs and starts the app, then connects")
@@ -277,6 +280,10 @@ pub fn parser() -> Command {
             .arg(opt("for", "mock, fail: how long to answer requests (default 10s)").id("duration"))
             .arg(opt("limit", "mock, fail: stop after this many requests").value_parser(clap::value_parser!(usize)))
             .arg(opt("then", "mock, fail: program to run meanwhile (no shell)")))
+        .subcommand(sub("clock", "live, iOS simulator: freeze, move or speed up the wall clock the app reads (after ddp launch --clock)")
+            .arg(choices("action", &["freeze", "travel", "scale", "reset", "status"]).required(true))
+            .arg(positional("value", "freeze, travel: 2027-01-01T09:00:00Z or a move such as +1d, -2h30m; scale: factor (60)")
+                .allow_hyphen_values(true)))
         .subcommand(sub("time", "live: pause, step, slow down or seek the app's animations")
             .arg(choices("action", &["pause", "resume", "step", "rate", "seek", "status"]).required(true))
             .arg(positional("value", "step: frames (default 1); rate: factor (0.1); seek: time from the pause point (500ms, -1s)")
@@ -650,6 +657,7 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         force: boolean(m, "force"),
         id_from_ref: false,
         reset: boolean(m, "reset"),
+        clock: boolean(m, "clock"),
         structure: boolean(m, "structure"),
         clear: boolean(m, "clear"),
         gone: boolean(m, "gone"),

@@ -440,6 +440,8 @@ class FakeApp:
         self.notify, self.notify_stuck = None, False
         # A list of 50 messages that a finger moves by as far as it went, as a list that does not fling.
         self.feed, self.feed_offset = False, 0
+        # ddp's clock library in the app (ddp launch --clock): the state file it reads, as ios/clock/ddp_clock.c does.
+        self.clock_file, self.clock_taken, self.clock_skew = None, (0, "real"), 0.0
         self.frozen = False  # the main thread blocked: the header, then no frames
         self.server = socket.socket()
         self.server.bind(("127.0.0.1", 0))
@@ -627,6 +629,22 @@ class FakeApp:
                         self.feed_offset = max(0, min(100 + 60 * 50 - 844, self.feed_offset + down[2] - round(params["y"])))
                 elif method == "screen.watch":
                     threading.Thread(target=watch, daemon=True).start()
+                elif method == "clock.read":
+                    real = clock.time()
+                    if self.clock_file is None:
+                        result = {"now": real}
+                    else:
+                        if self.clock_file.exists() and not self.clock_skew:
+                            self.clock_taken = tuple(self.clock_file.read_text().split())
+                        revision, mode, *numbers = self.clock_taken
+                        numbers = [float(n) for n in numbers]
+                        now = numbers[0] if mode == "frozen" else \
+                            numbers[1] + (real - numbers[0]) * numbers[2] if mode == "running" else real
+                        result = {"now": now, "revision": int(revision)}
+                    if self.clock_skew:
+                        # A library that takes the new state but reads another time: ddp must not say it moved.
+                        self.clock_taken = tuple(self.clock_file.read_text().split())
+                        result = {"now": real + self.clock_skew, "revision": int(self.clock_taken[0])}
                 elif method == "input.type":
                     self.typed += params["text"]
                 elif method == "input.key":
@@ -807,6 +825,33 @@ with tempfile.TemporaryDirectory() as directory:
     assert stuck.returncode == 1 and "the app still reports it off after 2000ms" in stuck.stderr and "turned" not in stuck.stdout, \
         stuck.stdout + stuck.stderr
     app.notify, app.notify_stuck = None, False
+    # clock: refused until the app runs ddp's clock library, then each change is what the app itself reads back.
+    clock_home = {"HOME": str(Path(directory, "clock-home"))}
+    unloaded = ddp_in(directory, "clock", "freeze", env=clock_home)
+    assert unloaded.returncode == 1 and "fake was not started with ddp's clock" in unloaded.stderr and \
+        "ddp launch fake --app fake --clock" in unloaded.stderr, unloaded.stderr
+    app.clock_file = Path(directory, "clock-home", ".ddp", "clock", "fake-fake.state")
+    app.clock_file.parent.mkdir(parents=True)
+    frozen = ddp_in(directory, "clock", "freeze", "2027-01-01T09:00:00Z", env=clock_home)
+    assert frozen.returncode == 0 and frozen.stdout == \
+        "clock frozen at 2027-01-01T09:00:00.000Z; the app reads 2027-01-01T09:00:00.000Z\n", frozen.stdout + frozen.stderr
+    moved = ddp_in(directory, "clock", "travel", "+1d", env=clock_home)
+    assert moved.returncode == 0 and moved.stdout.startswith("clock at 2027-01-02T09:00:0") and ", running; the app reads 2027-01-02T09:00:0" \
+        in moved.stdout, moved.stdout + moved.stderr
+    fast = ddp_in(directory, "clock", "scale", "60", env=clock_home)
+    assert fast.returncode == 0 and ", running 60.0x; the app reads 2027-01-02T09:" in fast.stdout, fast.stdout + fast.stderr
+    status = ddp_in(directory, "clock", "status", env=clock_home)
+    assert "running 60.0x" in status.stdout, status.stdout + status.stderr
+    for bad, said in (("tomorrow", "can't read time 'tomorrow'"), ("+1w", "can't read time '+1w'")):
+        refused = ddp_in(directory, "clock", "travel", bad, env=clock_home)
+        assert refused.returncode == 1 and said in refused.stderr, refused.stderr
+    app.clock_skew = 3600.0
+    skewed = ddp_in(directory, "clock", "freeze", "2027-06-01T00:00:00Z", env=clock_home)
+    assert skewed.returncode == 1 and "follows the new clock but reads" in skewed.stderr and not skewed.stdout, skewed.stdout + skewed.stderr
+    app.clock_skew = 0.0
+    real = ddp_in(directory, "clock", "reset", env=clock_home)
+    assert real.returncode == 0 and real.stdout.startswith("clock real; the app reads "), real.stdout + real.stderr
+    app.clock_file = None
     # No part of the element is inside the window: no finger gets there, so tap refuses whatever the hit test says,
     # says which way to bring it in, and check tappable does not count it (content scrolled out is no problem).
     app.panned = True

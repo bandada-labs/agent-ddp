@@ -60,4 +60,20 @@ enum TimeControl {
 
     private static func error(_ message: String) -> [String: Any] { ["type": "error", "error": message] }
 }
+
+/// `ddp clock`: the wall time the app reads now, and the revision of ddp's clock state the app follows. The revision
+/// comes from ddp's clock library (`ddp launch --clock`); without that library it is absent, and ddp says so.
+enum WallClock {
+    private typealias Revision = @convention(c) () -> Int64
+
+    static func read() -> [String: Any] {
+        // RTLD_DEFAULT: every image loaded in the app, the inserted clock library among them.
+        let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ddp_clock_revision")
+        let revision = symbol.map { unsafeBitCast($0, to: Revision.self)() }
+        // After the revision: the clock library takes a new state on the call that reports it.
+        var answer: [String: Any] = ["now": Date().timeIntervalSince1970]
+        if let revision { answer["revision"] = revision }
+        return answer
+    }
+}
 #endif

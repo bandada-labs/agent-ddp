@@ -1,6 +1,7 @@
 mod android_slim;
 mod args;
 mod checks;
+mod clock;
 mod compare;
 mod control;
 mod crash;
@@ -64,6 +65,7 @@ fn handler(command: &str) -> fn(&mut Args) -> Result<i32> {
         "eval" => live::evaluate,
         "net" => live::net,
         "time" => live::time_control,
+        "clock" => clock::clock,
         "read" => summary::read,
         "check" => run_check,
         "tap" => hit::tap,

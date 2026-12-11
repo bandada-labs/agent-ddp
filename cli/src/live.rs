@@ -248,8 +248,21 @@ pub fn launch(args: &mut Args) -> Result<i32> {
             "pass values as intent extras: --env KEY=VALUE"
         );
     }
+    if args.clock && platform != "ios" {
+        fail!(
+            "--clock is iOS simulators only: an Android app's clock is the device's",
+            "not_supported",
+            format!("ddp launch {device} --app {app}")
+        );
+    }
     if args.reset {
         reset_data(&platform, &device, &app)?;
+    }
+    let mut values = values;
+    let mut clock_note = String::new();
+    if args.clock {
+        values.extend(crate::clock::launch_values(&device, &app)?);
+        clock_note = crate::clock::launch_note(&device, &app);
     }
     let started = if platform == "ios" {
         let mut command = Command::new("xcrun");
@@ -295,7 +308,7 @@ pub fn launch(args: &mut Args) -> Result<i32> {
     } else if platform != "ios" {
         front = crate::tools::android_front_note(&device, &app);
     }
-    say!("launched {app} on {platform} {device}{front}");
+    say!("launched {app} on {platform} {device}{front}{clock_note}");
     // The old run's endpoint may still be on disk: wait until the new run's answers.
     let Some((session, snapshot)) = session_after_start(&platform, &device, &app, Duration::from_secs(15))? else {
         return Ok(0);
