@@ -5,6 +5,7 @@
 //! pixels, and a replay fails only when a target or an expected element is not on screen. ddp calls no model: the
 //! agent that walks is the model.
 use crate::args::Args;
+use crate::junit::{Case, Verdict};
 use crate::model::element_key;
 use crate::py;
 use crate::state::{ctx, failure, read_json, write_file, Result};
@@ -446,6 +447,82 @@ fn run_nested(argv: Vec<String>) -> (i32, String, Option<Value>, Option<crate::s
     (code, output, take_note(), crate::state::take_last_failure())
 }
 
+/// The app's log lines kept with a failed step: the newest of them since the app started.
+const EVIDENCE_LOG_LINES: &str = "200";
+
+/// What the device shows when a replay fails, kept beside the walk: the screen, the tree and the app's last log lines,
+/// each taken by the same ddp command an agent would run. One that cannot be taken is left out, never guessed.
+fn keep_evidence(dir: &Path, number: &str, (mode, _, device): &(String, String, String), app: &str) -> Vec<PathBuf> {
+    let _ = std::fs::remove_dir_all(dir);
+    if std::fs::create_dir_all(dir).is_err() {
+        return Vec::new();
+    }
+    let on_device = |mut argv: Vec<String>| {
+        if mode == "device" {
+            argv.extend(["--device".into(), device.clone()]);
+        }
+        argv
+    };
+    let stem = format!("step-{number:0>2}");
+    let mut kept = Vec::new();
+    let shot = dir.join(format!("{stem}.png"));
+    let (code, ..) = run_nested(on_device(vec!["screenshot".into(), shot.display().to_string()]));
+    if code == 0 && shot.exists() {
+        kept.push(shot);
+    }
+    for (suffix, mut argv) in [
+        ("tree", vec!["tree".to_string()]),
+        ("log", vec!["logs".to_string(), "--since-launch".into(), "--limit".into(), EVIDENCE_LOG_LINES.into()]),
+    ] {
+        if suffix == "log" && mode == "device" {
+            if app.is_empty() {
+                continue;
+            }
+            argv.extend(["--app".into(), app.to_string()]);
+        }
+        let (code, output, ..) = run_nested(on_device(argv));
+        let file = dir.join(format!("{stem}-{suffix}.txt"));
+        if code == 0 && !output.trim().is_empty() && write_file(&file, output).is_ok() {
+            kept.push(file);
+        }
+    }
+    kept
+}
+
+/// The replay as JUnit cases, one per step: the steps after a failed one did not run, and an expectation that failed
+/// when walked is not checked again.
+fn replay_cases(steps: &[&Value], results: &[Value], failed: Option<&str>, evidence: &[PathBuf]) -> Vec<Case> {
+    steps
+        .iter()
+        .map(|step| {
+            let number = py::str(&step["n"]);
+            let name = if step["type"] == "expect" {
+                format!(
+                    "step {number:0>2} expect {}",
+                    described(&json!({"given": step["given"], "seen": step["seen"]}))
+                )
+            } else {
+                format!("step {number:0>2} {}", py::str(&step["line"]).split(';').next().unwrap_or("").trim())
+            };
+            let result = results.iter().find(|r| r["n"] == step["n"]);
+            let verdict = match result {
+                Some(result) if result["ok"] == true => Verdict::Passed,
+                Some(_) => Verdict::Failed { message: failed.unwrap_or("failed").to_string(), detail: None },
+                None if step["type"] == "expect" && step["ok"] != true => {
+                    Verdict::Skipped { message: Some("not checked: it failed when walked".into()) }
+                }
+                None => Verdict::Skipped { message: Some("not run: an earlier step failed".into()) },
+            };
+            let mut case = Case::new(name, verdict);
+            if matches!(case.verdict, Verdict::Failed { .. }) && !evidence.is_empty() {
+                let paths: Vec<String> = evidence.iter().map(|p| p.display().to_string()).collect();
+                case.output = Some(format!("evidence: {}", paths.join(", ")));
+            }
+            case
+        })
+        .collect()
+}
+
 /// `ddp walk replay [walk] [--device D]`: every step again, with no model. One line when it passes; on a failure,
 /// the step, what was expected and what the screen has instead.
 fn replay(args: &Args) -> Result<i32> {
@@ -564,8 +641,23 @@ fn replay(args: &Args) -> Result<i32> {
     }
     drop(replaying);
     let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-    let result = json!({"walk": name, "platform": platform, "device": device, "ok": failed.is_none(), "steps": results, "failed": failed});
+    let evidence_dir = file.with_extension("").join(format!("replay-{platform}"));
+    let evidence = match (&failed, results.last()) {
+        (Some(_), Some(last)) => keep_evidence(&evidence_dir, &py::str(&last["n"]), &target, &py::str(&header["app"])),
+        _ => {
+            let _ = std::fs::remove_dir_all(&evidence_dir);
+            Vec::new()
+        }
+    };
+    let mut result = json!({"walk": name, "platform": platform, "device": device, "ok": failed.is_none(), "steps": results, "failed": failed});
+    if !evidence.is_empty() {
+        result["evidence"] = json!(evidence.iter().map(|p| p.display().to_string()).collect::<Vec<_>>());
+    }
     write_file(&file.with_extension(format!("{platform}.replay.json")), py::dumps(&result))?;
+    if let Some(junit) = &args.junit {
+        let cases = replay_cases(&steps, &results, failed.as_deref(), &evidence);
+        crate::junit::write(junit, &format!("ddp walk replay {name} on {platform}"), &cases, Some(seconds))?;
+    }
     match failed {
         None => {
             say!("replay {name} on {platform} {device}: {} steps passed in {seconds}s", steps.len());
@@ -580,6 +672,9 @@ fn replay(args: &Args) -> Result<i32> {
                 .take(8)
                 .collect();
             say!("on screen: {}", if shown.is_empty() { "no labeled elements".to_string() } else { shown.join(", ") });
+            if !evidence.is_empty() {
+                say!("evidence: {}", evidence_dir.display());
+            }
             Ok(1)
         }
     }

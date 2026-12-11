@@ -1,6 +1,7 @@
 //! `baseline` and `check baseline`: a kept take to compare against, with JUnit output.
 use super::{comparable_state, state_differences};
 use crate::args::Args;
+use crate::junit::{Case, Verdict};
 use crate::live::recording_for;
 use crate::model::{element_keys, frame_at, load, read_text, recording_path, with_origin};
 use crate::state::{ctx, write_file, Result};
@@ -75,51 +76,19 @@ pub fn check_baseline(args: &Args) -> Result<usize> {
     let changed = results.iter().filter(|(_, first)| first.is_some()).count();
     say!("baseline {name}: {changed} of {} elements changed", results.len());
     if let Some(junit) = &args.junit {
-        let cases: Vec<(String, Option<String>)> = results
+        let cases: Vec<Case> = results
             .iter()
             .map(|(key, first)| {
-                (key.clone(), first.as_ref().map(|(t, found)| format!("from t={t:.0}ms: {}", found.join("; "))))
+                let verdict = match first {
+                    Some((t, found)) => {
+                        Verdict::Failed { message: format!("from t={t:.0}ms: {}", found.join("; ")), detail: None }
+                    }
+                    None => Verdict::Passed,
+                };
+                Case::new(key.clone(), verdict)
             })
             .collect();
-        write_junit(junit, &format!("ddp baseline {name}"), &cases)?;
+        crate::junit::write(junit, &format!("ddp baseline {name}"), &cases, None)?;
     }
     Ok(changed)
-}
-
-fn quote_attribute(text: &str) -> String {
-    let escaped = text
-        .replace('&', "&amp;")
-        .replace('>', "&gt;")
-        .replace('<', "&lt;")
-        .replace('\n', "&#10;")
-        .replace('\r', "&#13;")
-        .replace('\t', "&#9;");
-    if escaped.contains('"') {
-        if escaped.contains('\'') {
-            format!("\"{}\"", escaped.replace('"', "&quot;"))
-        } else {
-            format!("'{escaped}'")
-        }
-    } else {
-        format!("\"{escaped}\"")
-    }
-}
-
-/// cases: (name, failure message or None).
-fn write_junit(path: &Path, suite: &str, cases: &[(String, Option<String>)]) -> Result<()> {
-    let failures = cases.iter().filter(|(_, m)| m.is_some()).count();
-    let mut lines =
-        vec![format!("<testsuite name={} tests=\"{}\" failures=\"{failures}\">", quote_attribute(suite), cases.len())];
-    for (name, message) in cases {
-        lines.push(match message {
-            Some(message) => format!(
-                "  <testcase name={}><failure message={}/></testcase>",
-                quote_attribute(name),
-                quote_attribute(message)
-            ),
-            None => format!("  <testcase name={}/>", quote_attribute(name)),
-        });
-    }
-    lines.push("</testsuite>".into());
-    write_file(path, lines.join("\n") + "\n")
 }

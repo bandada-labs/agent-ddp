@@ -648,6 +648,8 @@ struct TestRun {
     skipped_tests: Vec<String>,
     /// `Class#method` and the first line of its stack.
     failed: Vec<(String, String)>,
+    /// `Class#method` and its whole stack, for the failures the runner reported with one.
+    stacks: Vec<(String, String)>,
     /// The run ended early: the process died, or the instrumentation never ran. The test running then, if any.
     stopped: Option<(String, Option<String>)>,
     /// Every test that got its final code, in the order they ran.
@@ -691,6 +693,9 @@ fn instrumentation_run(output: &str) -> TestRun {
                 "-1" | "-2" => {
                     let stack = field("stack");
                     run.failed.push((test.clone(), stack.lines().next().unwrap_or("").trim().to_string()));
+                    if !stack.trim().is_empty() {
+                        run.stacks.push((test.clone(), stack.trim_end().to_string()));
+                    }
                 }
                 "-3" | "-4" => {
                     run.skipped += 1;
@@ -902,6 +907,8 @@ struct DeviceRun {
     times: Vec<(String, f64)>,
     /// The chunks this device took from the queue of a split run.
     from_tail: usize,
+    /// For each test that failed or ended a run: the device log's lines of its process while it ran.
+    logs: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// An emulator that was lost in the run and started again.
@@ -1097,6 +1104,7 @@ fn run_tests_on(
         restarts: Vec::new(),
         times: Vec::new(),
         from_tail: 0,
+        logs: std::collections::HashMap::new(),
     };
     // A device whose share of the split is empty, with nothing in the queue, has nothing to be ready for.
     let empty_share = matches!(part, Part::Named(tests) if tests.is_empty());
@@ -1176,11 +1184,26 @@ fn run_part(
         done.runner_start = done.runner_start.or(first_line.map(|waited| py::round_f(waited.as_secs_f64(), 1)));
         done.times.extend(test_seconds(&output, &line_times));
         let run = instrumentation_run(&output);
+        // Read now: an emulator started again, or the next part's tests, would take these lines with them.
+        let ended_badly =
+            run.failed.iter().map(|(test, _)| test).chain(run.stopped.iter().filter_map(|(_, test)| test.as_ref()));
+        let ended_badly: Vec<&String> = ended_badly.collect();
+        // A device lost from outside does not answer: asking it would only wait.
+        if !ended_badly.is_empty() && stopped_from_outside.is_none() {
+            if let Some(log) = device_log(adb_program, device) {
+                for test in ended_badly {
+                    if let Some(lines) = test_log_slice(&log, test) {
+                        done.logs.insert(test.clone(), lines);
+                    }
+                }
+            }
+        }
         total.passed += run.passed;
         total.passed_tests.extend(run.passed_tests);
         total.skipped += run.skipped;
         total.skipped_tests.extend(run.skipped_tests);
         total.failed.extend(run.failed);
+        total.stacks.extend(run.stacks);
         total.finished.extend(run.finished);
         // Why it ended early, the test running then, and whether the device is lost. An emulator that dies takes the
         // output with it before ddp asks, so a run that just ended asks now.
@@ -1292,6 +1315,49 @@ fn continue_with_the_rest(adb_program: &str, device: &str, runner: &str, part: &
         return false;
     }
     true
+}
+
+/// The device's whole log as it holds it now, with each line's process. None when the device does not answer in time.
+fn device_log(adb_program: &str, device: &str) -> Option<String> {
+    let read = crate::up::capture_within(
+        adb_program,
+        &["-s", device, "logcat", "-d", "-v", "threadtime"],
+        Duration::from_secs(15),
+    )?;
+    Some(read.stdout).filter(|log| !log.trim().is_empty())
+}
+
+/// The most lines kept from one test's log.
+const TEST_LOG_LINES: usize = 2000;
+
+/// One test's lines in a `logcat -v threadtime` log, as AndroidJUnitRunner marks them: from its last "started:" line
+/// for the test to its "finished:" line, the lines of that process only. A test whose process died has no "finished":
+/// its lines go to the next test's start or to the end of the log. None when the log holds no start for the test (the
+/// buffer moved past it, or the device was started again): then nothing is said about its log.
+fn test_log_slice(log: &str, test: &str) -> Option<Vec<String>> {
+    let (class, method) = test.split_once('#')?;
+    let started = format!("TestRunner: started: {method}({class})");
+    let finished = format!("TestRunner: finished: {method}({class})");
+    let lines: Vec<&str> = log.lines().collect();
+    let from = lines.iter().rposition(|line| line.contains(&started))?;
+    let process = |line: &str| line.split_whitespace().nth(2).map(str::to_string);
+    let pid = process(lines[from])?;
+    let mut slice = Vec::new();
+    for line in lines[from..].iter().filter(|line| process(line).as_ref() == Some(&pid)) {
+        if !slice.is_empty() && line.contains("TestRunner: started: ") {
+            break;
+        }
+        slice.push(line.to_string());
+        if line.contains(&finished) {
+            break;
+        }
+    }
+    if slice.len() > TEST_LOG_LINES {
+        let cut = slice.len() - TEST_LOG_LINES;
+        slice.drain(..cut);
+        slice.insert(0, format!("... {cut} earlier lines left out"));
+    }
+    Some(slice)
 }
 
 /// How long each test took, from when the runner said it started to its verdict, as ddp read the lines (`at`: the
@@ -1664,6 +1730,15 @@ pub fn test(args: &mut Args) -> Result<i32> {
     let failures: usize = runs.iter().map(|r| r.run.failed.len()).sum();
     let flaky: usize = runs.iter().map(|r| r.run.flaky.len()).sum();
     let all_ran = runs.iter().all(|r| r.run.failed.is_empty() && r.run.stopped.is_none());
+    let evidence = keep_test_evidence(&runs, shards > 1);
+    if let Some(junit) = &args.junit {
+        crate::junit::write(
+            junit,
+            &format!("ddp test {app}"),
+            &test_cases(&runs, &evidence, shards > 1),
+            Some(seconds),
+        )?;
+    }
     let (phases_line, phases) = test_phases(&devices, install, listing, &runs, seconds);
     if ctx().json {
         let on = |device: &str, mut entry: Value| {
@@ -1675,7 +1750,13 @@ pub fn test(args: &mut Args) -> Result<i32> {
         let failed: Vec<Value> = runs
             .iter()
             .flat_map(|r| {
-                r.run.failed.iter().map(|(test, message)| on(&r.device, json!({"test": test, "message": message})))
+                r.run.failed.iter().map(|(test, message)| {
+                    let mut entry = json!({"test": test, "message": message});
+                    if let Some(file) = evidence.get(&(r.device.clone(), test.clone())) {
+                        entry["evidence"] = json!(file.display().to_string());
+                    }
+                    on(&r.device, entry)
+                })
             })
             .collect();
         let stopped: Vec<Value> = runs
@@ -1730,6 +1811,9 @@ pub fn test(args: &mut Args) -> Result<i32> {
         }
         for (test, message) in &device_run.run.failed {
             say!("FAIL {test}{on}: {message}");
+            if let Some(file) = evidence.get(&(device_run.device.clone(), test.clone())) {
+                say!("  evidence: {}", file.display());
+            }
         }
         for (test, message) in &device_run.run.flaky {
             say!("FLAKY {test}{on}: failed first ({message}), passed when run again");
@@ -1772,6 +1856,95 @@ pub fn test(args: &mut Args) -> Result<i32> {
         );
     }
     Ok(if all_ran { 0 } else { 1 })
+}
+
+/// Where a run's failure evidence goes: one file per failed test, the last run's only.
+fn test_failures_dir() -> std::path::PathBuf {
+    ctx().dir.join("test-failures")
+}
+
+/// A file name for a test: its name with what a file system may refuse replaced.
+fn file_name_of(test: &str) -> String {
+    test.chars().map(|c| if c.is_ascii_alphanumeric() || "#-_.$".contains(c) { c } else { '_' }).collect()
+}
+
+/// For each failed test, a file with what the runner said (its whole stack) and its process's log lines while it
+/// ran. A screenshot is not kept: the runner reports a failure after the test's teardown, so the screen then is not
+/// the screen it failed on. Keyed by (device, test).
+fn keep_test_evidence(
+    runs: &[DeviceRun],
+    per_device: bool,
+) -> std::collections::HashMap<(String, String), std::path::PathBuf> {
+    let dir = test_failures_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut kept = std::collections::HashMap::new();
+    for run in runs {
+        let folder = if per_device { dir.join(file_name_of(&run.device)) } else { dir.clone() };
+        for (test, message) in &run.run.failed {
+            let stack = run.run.stacks.iter().find(|(name, _)| name == test).map(|(_, stack)| stack.as_str());
+            let log = match run.logs.get(test) {
+                Some(lines) => format!(
+                    "log ({} lines of the test's process, from the runner's start of the test to its end):\n{}\n",
+                    lines.len(),
+                    lines.join("\n")
+                ),
+                None => "log: none read (the device's log no longer held the test's start)\n".to_string(),
+            };
+            let text = format!(
+                "FAIL {test} on {}: {message}\n\nwhat the runner said:\n{}\n\n{log}",
+                run.device,
+                stack.unwrap_or(message)
+            );
+            let file = folder.join(format!("{}.txt", file_name_of(test)));
+            if write_file(&file, text).is_ok() {
+                kept.insert((run.device.clone(), test.clone()), file);
+            }
+        }
+    }
+    kept
+}
+
+/// The run as JUnit cases, only what the runner said: passed, failed (with its whole stack), skipped; a flaky test
+/// passed, its first failure beside it; the test a run stopped in, an error.
+fn test_cases(
+    runs: &[DeviceRun],
+    evidence: &std::collections::HashMap<(String, String), std::path::PathBuf>,
+    per_device: bool,
+) -> Vec<crate::junit::Case> {
+    use crate::junit::{Case, Verdict};
+    let mut cases = Vec::new();
+    for run in runs {
+        let case = |test: &str, verdict: Verdict| {
+            let (class, method) = test.split_once('#').unwrap_or(("", test));
+            let mut case = Case::new(method, verdict);
+            case.classname = Some(if per_device { format!("{class} on {}", run.device) } else { class.to_string() });
+            case.seconds = run.times.iter().rev().find(|(name, _)| name == test).map(|(_, seconds)| *seconds);
+            case
+        };
+        for test in &run.run.passed_tests {
+            cases.push(case(test, Verdict::Passed));
+        }
+        for (test, first) in &run.run.flaky {
+            let mut flaky = case(test, Verdict::Passed);
+            flaky.output = Some(format!("FLAKY: failed first ({first}), passed when run again"));
+            cases.push(flaky);
+        }
+        for (test, message) in &run.run.failed {
+            let stack = run.run.stacks.iter().find(|(name, _)| name == test).map(|(_, stack)| stack.clone());
+            let mut failed = case(test, Verdict::Failed { message: message.clone(), detail: stack });
+            failed.output =
+                evidence.get(&(run.device.clone(), test.clone())).map(|f| format!("evidence: {}", f.display()));
+            cases.push(failed);
+        }
+        for test in &run.run.skipped_tests {
+            cases.push(case(test, Verdict::Skipped { message: None }));
+        }
+        if let Some((why, test)) = &run.run.stopped {
+            let name = test.clone().unwrap_or_else(|| format!("#the run on {}", run.device));
+            cases.push(case(&name, Verdict::Error { message: why.clone() }));
+        }
+    }
+    cases
 }
 
 /// iOS content size categories as `simctl ui content_size` names them. `default` and `largest` are the names the
@@ -2987,6 +3160,27 @@ mod tests {
     }
 
     #[test]
+    fn a_test_log_slice_is_its_process_from_the_runners_start_to_its_finish() {
+        let log = "12-11 10:00:00.000  100  100 I TestRunner: started: one(a.B)\n\
+                   12-11 10:00:00.100  100  101 I App: first try\n\
+                   12-11 10:00:00.200  100  100 I TestRunner: finished: one(a.B)\n\
+                   12-11 10:00:01.000  200  200 I TestRunner: started: one(a.B)\n\
+                   12-11 10:00:01.100  300  300 W Other: not the app\n\
+                   12-11 10:00:01.200  200  201 E App: boom\n\
+                   12-11 10:00:01.300  200  200 I TestRunner: failed: one(a.B)\n\
+                   12-11 10:00:01.400  200  200 I TestRunner: finished: one(a.B)\n\
+                   12-11 10:00:01.500  200  200 I TestRunner: started: two(a.B)\n\
+                   12-11 10:00:01.600  200  201 E AndroidRuntime: FATAL EXCEPTION: main\n";
+        let one = test_log_slice(log, "a.B#one").unwrap();
+        assert_eq!(one.len(), 4, "{one:?}");
+        assert!(one[0].contains("started: one") && one[1].contains("App: boom") && one[3].contains("finished: one"));
+        // A test whose process died has no "finished": its lines go to the end of the log.
+        let two = test_log_slice(log, "a.B#two").unwrap();
+        assert!(two.len() == 2 && two[1].contains("FATAL EXCEPTION"), "{two:?}");
+        assert_eq!(test_log_slice(log, "a.B#three"), None);
+    }
+
+    #[test]
     fn an_instrumentation_run_counts_each_test_by_its_final_code() {
         let status = |test: &str, code: i32, extra: &str| {
             format!("INSTRUMENTATION_STATUS: class=dev.app.SampleTest\nINSTRUMENTATION_STATUS: current=1\n{extra}INSTRUMENTATION_STATUS: test={test}\nINSTRUMENTATION_STATUS_CODE: {code}\n")
@@ -3005,6 +3199,10 @@ mod tests {
                 failed: vec![(
                     "dev.app.SampleTest#failsWhenAsked".into(),
                     "org.junit.ComparisonFailure: expected:<[expected]> but was:<[actual]>".into()
+                )],
+                stacks: vec![(
+                    "dev.app.SampleTest#failsWhenAsked".into(),
+                    "org.junit.ComparisonFailure: expected:<[expected]> but was:<[actual]>\n\tat org.junit.Assert.assertEquals(Assert.java:117)".into()
                 )],
                 stopped: None,
                 finished: ["packageName", "failsWhenAsked", "skipped"]

@@ -71,6 +71,7 @@ ddp job 7                        # Android: run a scheduled job now
 ddp launch <device> --app ID --reset   # wipe the app's data first (the iOS Keychain stays)
 ddp stop; ddp clear              # stop the app; clear its data (stops it too); the session stays
 ddp test --class com.app.LoginTest   # Android instrumentation: FAIL lines, then "2 passed, 1 failed, 0 skipped"; exit 1 on a failure
+ddp test --junit report.xml          # also a JUnit report; each FAIL names its evidence file: the whole stack, the test's log lines
 ddp test --install app.apk --install app-test.apk   # the APKs first (not sent again when unchanged), then a "phases:" line: boot, install, focus, runner start, tests
 # an emulator that dies in the run is started again and the run goes on (RESTARTED ...); a crashed test is a FAIL and the rest still runs; no_focus: the device's fault, not the app's
 ddp up --platform android --gpu vulkan   # on the graphics card, warm from its own snapshot; refuses when memory is short (--clean, or ddp clean, ends idle Gradle daemons)
@@ -164,6 +165,7 @@ ddp walk start "add a note, then delete it"   # every action from here is a step
 ddp walk expect "Note deleted"   # a check the replay repeats
 ddp walk end pass                # one line per step, the file, the screenshots
 ddp walk replay add-a-note-then-delete-it --device <other>   # again with no model, by label, never by pixels
+                                                             # a failure keeps screen, tree, log: the evidence: line; --junit <file>
 ddp walk parity add-a-note-then-delete-it                    # last iOS replay against last Android replay
 ```
 

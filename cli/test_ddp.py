@@ -1151,8 +1151,16 @@ with tempfile.TemporaryDirectory() as directory:
     assert replayed.returncode == 0 and re.fullmatch(r"replay save-the-form on android runner-fake: 2 steps passed in [\d.]+s\n", replayed.stdout), replayed.stdout + replayed.stderr
     assert app.runner == [("input.tap", {"x": 110, "y": 60})], app.runner
     app.saved, app.hide_save = False, True
-    broken = ddp_in(directory, "walk", "replay", "save-the-form", "--device", "runner-fake", env=host)
+    broken = ddp_in(directory, "walk", "replay", "save-the-form", "--device", "runner-fake", "--junit", "replay.xml", env=host)
     assert broken.returncode == 1 and 'FAIL at step 1, tap "Save": not on screen' in broken.stdout and 'on screen: "Off"' in broken.stdout, broken.stdout + broken.stderr
+    # A failed replay keeps what the device showed then: the screen and the tree, taken as ddp screenshot and ddp tree.
+    evidence = Path(directory, ".ddp", "walks", "save-the-form", "replay-android")
+    assert f"evidence: {Path('.ddp', 'walks', 'save-the-form', 'replay-android')}\n" in broken.stdout, broken.stdout
+    assert Path(evidence, "step-01.png").exists() and '"Off"' in Path(evidence, "step-01-tree.txt").read_text(), sorted(os.listdir(evidence))
+    replay_xml = Path(directory, "replay.xml").read_text()
+    assert replay_xml.startswith('<testsuite name="ddp walk replay save-the-form on android" tests="2" failures="1" skipped="1" time="') \
+        and '<failure message=\'step 1, tap "Save": not on screen after 5s\'/><system-out>evidence: ' in replay_xml \
+        and '<testcase name=\'step 02 expect "Saved"\'><skipped message="not run: an earlier step failed"/></testcase>' in replay_xml, replay_xml
     app.hide_save = False
     assert "save-the-form pass 2 steps android: Save the form" in ddp_in(directory, "walk", "list").stdout
     # Two elements with one label are two names and two refs: the second ref touches the second element.
@@ -1385,7 +1393,8 @@ with tempfile.TemporaryDirectory() as directory:
                                    "--env", "listener=fake.Reset", "--env", "notClass=fake.C", env=shards).stdout)
     listing = next(line for line in shard_log.read_text().splitlines() if "-e log true" in line)
     assert "listener" not in listing and "-e 'notClass' 'fake.C'" in listing, listing
-    assert split_json["passed"] == 3 and split_json["failed"] == [{"test": "fake.B#four", "message": "java.lang.AssertionError: boom", "device": "shard-a"}] \
+    assert split_json["passed"] == 3 and split_json["failed"] == [{"test": "fake.B#four", "message": "java.lang.AssertionError: boom",
+                                                                    "evidence": str(Path(".ddp", "test-failures", "shard-a", "fake.B#four.txt")), "device": "shard-a"}] \
         and [d["device"] for d in split_json["devices"]] == ["shard-a", "shard-b"] and "listing" in split_json["phases"], split_json
     assert Path(directory, "pushed-shard-a").read_text() == "fake.B#three\nfake.B#four\n", Path(directory, "pushed-shard-a").read_text()
     # One device that ran none of its share is no pass, though the other's passed.
@@ -1604,6 +1613,9 @@ with tempfile.TemporaryDirectory() as directory:
                          "case \"$*\" in\n"
                          "*'pm list instrumentation'*) echo 'instrumentation:fake.test/androidx.test.runner.AndroidJUnitRunner (target=fake)';;\n"
                          "*'-s none-fake'*'am instrument'*) echo 'INSTRUMENTATION_CODE: -1';;\n"
+                         "*'logcat -d'*) printf '%s\\n' '12-11 10:00:00.000  77  77 I TestRunner: started: three(fake.Suite)' "
+                         "'12-11 10:00:00.100  88  88 W Other: not the app' '12-11 10:00:00.200  77  78 E Fake: broke here' "
+                         "'12-11 10:00:00.300  77  77 I TestRunner: finished: three(fake.Suite)';;\n"
                          "*'-e testFile'*) " + block("two", 0) + block("three", -2, "echo 'INSTRUMENTATION_STATUS: stack=again'; ")
                          + "echo 'INSTRUMENTATION_CODE: -1';;\n"
                          "*'am instrument'*) " + block("one", 0) + block("two", -2, "echo 'INSTRUMENTATION_STATUS: stack=first'; ")
@@ -1613,10 +1625,23 @@ with tempfile.TemporaryDirectory() as directory:
                          "esac\n")
     rerun_adb.chmod(0o755)
     reruns = {"PATH": f"{rerun_adb.parent}:{os.environ['PATH']}", "HOME": str(home)}
-    plain = ddp_in(directory, "test", "--device", "rerun-fake", "--app", "fake", "--no-focus-check", env=reruns)
+    plain = ddp_in(directory, "test", "--device", "rerun-fake", "--app", "fake", "--no-focus-check", "--junit", "tests.xml", env=reruns)
     assert plain.returncode == 1 and "FLAKY" not in plain.stdout and "testFile" not in rerun_log.read_text() and \
         "SKIPPED fake.Suite#four\n" in plain.stdout and \
         re.search(r"in [\d.]+s: 1 passed, 2 failed, 1 skipped\n", plain.stdout), plain.stdout + plain.stderr
+    # Each failure keeps what the runner said and its process's log lines between the runner's start and finish of
+    # the test; a test the log holds no start for says so, nothing guessed.
+    failures = Path(".ddp", "test-failures")
+    assert f"FAIL fake.Suite#three: always\n  evidence: {failures / 'fake.Suite#three.txt'}\n" in plain.stdout, plain.stdout
+    three = Path(directory, failures, "fake.Suite#three.txt").read_text()
+    assert three.startswith("FAIL fake.Suite#three on rerun-fake: always\n\nwhat the runner said:\nalways\n\nlog (3 lines") \
+        and "E Fake: broke here" in three and "not the app" not in three, three
+    assert "log: none read" in Path(directory, failures, "fake.Suite#two.txt").read_text()
+    tests_xml = Path(directory, "tests.xml").read_text()
+    assert tests_xml.startswith('<testsuite name="ddp test fake" tests="4" failures="2" skipped="1" time="') \
+        and '<testcase name="one" classname="fake.Suite"' in tests_xml \
+        and '<failure message="always">always</failure><system-out>evidence: ' in tests_xml \
+        and re.search(r'<testcase name="four" classname="fake.Suite"( time="[\d.]+")?><skipped/></testcase>', tests_xml), tests_xml
     again = ddp_in(directory, "test", "--device", "rerun-fake", "--app", "fake", "--no-focus-check", "--rerun-failed", env=reruns)
     assert again.returncode == 1 and "FLAKY fake.Suite#two: failed first (first), passed when run again\n" in again.stdout \
         and "FAIL fake.Suite#three: always\n" in again.stdout and "FAIL fake.Suite#two" not in again.stdout \

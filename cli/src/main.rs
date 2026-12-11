@@ -11,6 +11,7 @@ mod hit;
 mod inspect;
 mod install;
 mod ios_slim;
+mod junit;
 mod lease;
 mod live;
 mod memory;
