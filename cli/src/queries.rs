@@ -116,6 +116,17 @@ fn public_node(node: &Value) -> Value {
     copy
 }
 
+/// ` checked`, ` unchecked` or ` mixed` for an element's `checked`, as the tree without the library marks it; empty
+/// when the app gives none.
+pub fn checked_mark(checked: &Value) -> String {
+    match checked {
+        Value::Bool(true) => " checked".to_string(),
+        Value::Bool(false) => " unchecked".to_string(),
+        Value::String(state) => format!(" {state}"),
+        _ => String::new(),
+    }
+}
+
 pub fn tree(args: &mut Args) -> Result<i32> {
     if crate::runner::device_mode(args) {
         return crate::runner::tree(args);
@@ -254,12 +265,7 @@ pub fn tree(args: &mut Args) -> Result<i32> {
         };
         let indent = "  ".repeat(*depth);
         // Where the app reports one, the state as the tree without the library marks it.
-        let checked = match &element["checked"] {
-            Value::Bool(true) => " checked".to_string(),
-            Value::Bool(false) => " unchecked".to_string(),
-            Value::String(state) => format!(" {state}"),
-            _ => String::new(),
-        };
+        let checked = checked_mark(&element["checked"]);
         say!("{indent}{} {key}{label} {}{checked}", refs[&key], py::str(&element["frame"]));
         if !args.interactive {
             for node in frame.owned(Some(&key)) {

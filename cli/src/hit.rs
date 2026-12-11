@@ -452,7 +452,17 @@ fn outcome(settled: &Frame, after: &Frame, changed: &[String], still_changing: b
             None => format!("{} -> {}", quoted(old), quoted(new)),
         })
         .collect();
-    changed_text.extend(changed.iter().filter(|k| was.contains(k) && is.contains(k)).map(&named));
+    // A switch's new state is the change a person sees, said the way `tree` marks it.
+    let state_of =
+        |frame: &Frame, key: &String| frame.element(key).map(|e| e["checked"].clone()).unwrap_or(Value::Null);
+    changed_text.extend(changed.iter().filter(|k| was.contains(k) && is.contains(k)).map(|key| {
+        match (state_of(settled, key), state_of(after, key)) {
+            (before, now) if before != now && !now.is_null() => {
+                format!("{}{}", named(key), crate::queries::checked_mark(&now))
+            }
+            _ => named(key),
+        }
+    }));
     let new = changed.iter().filter(|k| !was.contains(k)).cloned().collect();
     let changed: Vec<String> = changed.iter().filter(|k| !paired(k)).cloned().collect();
     let changed = &changed[..];

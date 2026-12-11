@@ -790,6 +790,10 @@ with tempfile.TemporaryDirectory() as directory:
     by_row = ddp_in(directory, "toggle", "Notifications", "off")
     assert by_row.returncode == 0 and "turned Notifications (notify) off" in by_row.stdout and app.notify is False, \
         by_row.stdout + by_row.stderr
+    # A plain tap that turns it says so the way tree marks it.
+    tapped_switch = ddp_in(directory, "tap", "notify")
+    assert re.search(r"changed: @e\d+ notify checked", tapped_switch.stdout) and app.notify, tapped_switch.stdout + tapped_switch.stderr
+    app.notify = False
     # No state the app reports, or a state that is neither: refused before any touch.
     touches_before = len(app.touches)
     stateless = ddp_in(directory, "toggle", "button", "on")

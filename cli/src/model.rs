@@ -465,7 +465,7 @@ pub fn element_state(frame: &Frame, key: &str) -> Option<Value> {
         let first = if truthy(Some(colors)) { colors[0]["color"].clone() } else { Value::Null };
         json!([first, n["pixels"]["peakAlpha"].clone()])
     });
-    Some(obj(vec![
+    let mut state = obj(vec![
         ("frame", element["frame"].clone()),
         ("drawn", drawn),
         ("label", element.get("label").cloned().unwrap_or(Value::Null)),
@@ -484,7 +484,12 @@ pub fn element_state(frame: &Frame, key: &str) -> Option<Value> {
         ("kinds", json!(kinds)),
         ("draws", json!(owned.iter().filter(|n| n["kind"] == "draw").count())),
         ("pixels", pixels.unwrap_or(Value::Null)),
-    ]))
+    ]);
+    // Only where the app gives one, so an element without it reads as before.
+    if let Some(checked) = element.get("checked").filter(|checked| !checked.is_null()) {
+        state["checked"] = checked.clone();
+    }
+    Some(state)
 }
 
 pub fn union(rects: &[Value]) -> Value {
