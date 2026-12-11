@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const TAP_WAIT_MS: u64 = 2000;
 /// How long `toggle` waits for the app to report the new state after the touch.
 const TOGGLE_WAIT_MS: u64 = 2000;
+/// How long `toggle` holds its touch before it lifts.
+const TOGGLE_HOLD_MS: u64 = 250;
 /// How long `tap` looks for a change on screen after the touch.
 const CHANGE_WAIT_MS: u64 = 1000;
 const POLL_MS: u64 = 50;
@@ -124,7 +126,11 @@ pub fn toggle(args: &mut Args) -> Result<i32> {
     let mut link = open(&session)?;
     let (hit, _) = wait_until_tappable(&mut link, "toggle", &control_key, &control, window_size(&before.header))?;
     let at = (f(&hit["point"][0]), f(&hit["point"][1]));
-    touch(&mut link, at)?;
+    // A switch on the iOS 27 simulator ignores a touch that lifts at once (12-11, sample); a held one turns it. Under
+    // Android's long-press time, so there it is still a tap.
+    link.call("input.touch", json!({"phase": "down", "x": at.0, "y": at.1}))?;
+    std::thread::sleep(Duration::from_millis(TOGGLE_HOLD_MS));
+    link.call("input.touch", json!({"phase": "up", "x": at.0, "y": at.1}))?;
     link.close();
     let deadline = Instant::now() + Duration::from_millis(TOGGLE_WAIT_MS);
     loop {
