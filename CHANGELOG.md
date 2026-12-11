@@ -25,6 +25,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 - `ddp up --clean` ends the idle Gradle daemons when memory is short and looks again, before it refuses. A restart keeps it.
 - `ddp test --on` keeps the shortest classes, about a tenth of the time, in a queue that the device done first takes from, so the devices end closer together when one runs slower than last time. `--json` gives each device's `from_tail`.
 - `ddp test --stall` gives a test 3 times what it took when it last ran, when that is longer than the stall time, so a test that is slow on a busy host is not stopped while it still draws.
+- `ddp up` on Android starts the guest with 1792 MB of RAM and `-lowram`, instead of the 2560 MB the emulator forces without it. An app's full test set passed the same (591 passed, 0 failed), with 0.5 to 0.9 GB less host memory per emulator. `--memory <MB>` (1024 or more) sets another size; a restart keeps it. The memory bar before the boot counts this guest size plus 2 GB, not the AVD's `hw.ramSize`.
 - The next step of an error names the binary that gave it, so a beta installed as `ddp-beta` says `ddp-beta clean`, not the `ddp` of another version on the PATH.
 
 ### Fixed

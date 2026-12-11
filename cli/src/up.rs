@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 const IOS_BASE: &str = "ddp-base";
 const ANDROID_BASE: &str = "ddp_base";
+/// The Android guest's RAM, in MB. The emulator raises anything under 2560 to 2560 unless it is started with -lowram;
+/// at 1792 an app's full test set passed the same as at 2560, with 0.5 to 0.9 GB less host memory per emulator.
+const ANDROID_GUEST_MB: u32 = 1792;
 const IOS_RUN_PREFIX: &str = "ddp-run-";
 /// Emulator console ports ddp may take. 5554-5558 are left to people and other tools.
 const ANDROID_PORTS: std::ops::RangeInclusive<u16> = 5560..=5680;
@@ -152,6 +155,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             slim,
             keep: args.keep.as_deref(),
             wait_network: args.wait_network,
+            memory: args.guest_memory.unwrap_or(ANDROID_GUEST_MB),
         };
         up_android(&asked, args.port.map(asked_port).transpose()?)?
     };
@@ -170,6 +174,9 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
         if let Some(value) = value {
             device[key] = json!(value);
         }
+    }
+    if let Some(memory) = args.guest_memory {
+        device["memory"] = json!(memory);
     }
     if args.cold {
         device["cold"] = json!(true);
@@ -696,11 +703,13 @@ struct Asked<'a> {
     keep: Option<&'a str>,
     /// Return only once the guest has a network address of its own.
     wait_network: bool,
+    /// The guest's RAM in MB.
+    memory: u32,
 }
 
 /// Boots the emulator on a free port of ddp's range, or on the port given (an emulator of ddp's being started again).
 fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
-    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep, wait_network } = *asked;
+    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep, wait_network, memory } = *asked;
     // Before the memory guard and the boot: a mistyped --keep costs nothing.
     let wanted_off = match slim.then(|| android_slim::wanted_off(keep)) {
         Some(Err(unknown)) => fail!(
@@ -712,7 +721,7 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         None => None,
     };
     let display = if gpu == Some(Gpu::Host) { host_display()? } else { None };
-    crate::memory::guard(base_name, min_free, clean)?;
+    crate::memory::guard(base_name, u64::from(memory), min_free, clean)?;
     if !avd_exists(base_name)? {
         // Only ddp's own base is made on first use: a mistyped --base must not cost a new AVD and a boot.
         if base_name != ANDROID_BASE {
@@ -722,14 +731,14 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
                 "emulator -list-avds lists them; without --base ddp makes and uses its own"
             );
         }
-        make_android_base(base_name)?;
+        make_android_base(base_name, memory)?;
     }
     let on_the_card = gpu.filter(|gpu| gpu.on_the_card());
     let mut snapshot = on_the_card.and_then(Gpu::snapshot).filter(|_| !cold);
     if let (Some(gpu), Some(name)) = (on_the_card, snapshot) {
         if !has_snapshot(base_name, name) {
             // Without its snapshot the run still starts, cold as before.
-            if let Err(not_made) = make_snapshot(base_name, gpu, name, display.as_ref()) {
+            if let Err(not_made) = make_snapshot(base_name, gpu, name, memory, display.as_ref()) {
                 crate::warn!("ddp: no snapshot {name} of {base_name}, so a cold boot: {}", not_made.message);
                 snapshot = None;
             }
@@ -748,7 +757,7 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         None if cold || on_the_card.is_some() => arguments.push("-no-snapshot"),
         None => {}
     }
-    let mut emulator = start_emulator(base_name, port, &arguments, gpu, display.as_ref())?;
+    let mut emulator = start_emulator(base_name, port, memory, &arguments, gpu, display.as_ref())?;
     let adb = adb_path()?;
     wait_android_boot(&serial, &mut emulator)?;
     let said = std::fs::read_to_string(&emulator.log_file).unwrap_or_default();
@@ -894,11 +903,24 @@ pub fn restart(id: &str) -> Result<()> {
         slim: old["slim"] == true,
         keep: old["keep"].as_str(),
         wait_network: old["wait_network"] == true,
+        memory: old["memory"].as_u64().and_then(|memory| u32::try_from(memory).ok()).unwrap_or(ANDROID_GUEST_MB),
     };
     let mut fresh = up_android(&asked, Some(port))?;
     // The boot the phases name stays the one `ddp up` did: a restart's time is counted where it happens.
-    for key in ["gpu", "install", "app", "min_free", "hwui", "cold", "clean", "slim", "keep", "wait_network", "boot_s"]
-    {
+    for key in [
+        "gpu",
+        "install",
+        "app",
+        "min_free",
+        "hwui",
+        "cold",
+        "clean",
+        "slim",
+        "keep",
+        "wait_network",
+        "memory",
+        "boot_s",
+    ] {
         if !old[key].is_null() {
             fresh[key] = old[key].clone();
         }
@@ -977,6 +999,12 @@ fn asked_port(port: u16) -> Result<u16> {
 }
 
 /// The lowest even console port in ddp's range that no emulator holds and nothing listens on (port and port + 1).
+/// Without -lowram the emulator raises a guest under 2560 MB to 2560 ("Increasing RAM size to 2560MB"). -lowram
+/// lifts only that floor: the guest's ro.config.low_ram stays unset, so Android's low-RAM rules stay off.
+fn guest_memory_arguments(guest_mb: u32) -> [String; 3] {
+    ["-lowram".to_string(), "-memory".to_string(), guest_mb.to_string()]
+}
+
 fn free_emulator_port() -> Result<u16> {
     let attached = capture(&adb_path()?, &["devices"]).stdout;
     let free = ANDROID_PORTS.step_by(2).find(|port| port_is_free(&attached, *port));
@@ -989,12 +1017,14 @@ fn free_emulator_port() -> Result<u16> {
 fn start_emulator(
     avd: &str,
     port: u16,
+    guest_mb: u32,
     arguments: &[&str],
     gpu: Option<Gpu>,
     display: Option<&Display>,
 ) -> Result<Emulator> {
     let mut command = Command::new(sdk_tool("emulator/emulator")?);
     command.args(["-avd", avd, "-port", &port.to_string(), "-no-window", "-no-audio", "-no-boot-anim"]);
+    command.args(guest_memory_arguments(guest_mb));
     command.args(arguments);
     // Vulkan needs no display, and it is started the way it was measured to hold: without one.
     if gpu == Some(Gpu::Vulkan) && cfg!(target_os = "linux") {
@@ -1108,7 +1138,7 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
 
 /// An AVD on the newest installed google_apis image for this Mac's CPU, cold-booted once and closed so the
 /// emulator saves its quickboot snapshot, which read-only runs then start from.
-fn make_android_base(name: &str) -> Result<()> {
+fn make_android_base(name: &str, guest_mb: u32) -> Result<()> {
     let sdk = std::env::var("ANDROID_HOME").or_else(|_| std::env::var("ANDROID_SDK_ROOT")).map_err(|_| {
         failure("ANDROID_HOME is not set", "sdk_missing", Some("export ANDROID_HOME=<Android SDK folder>"))
     })?;
@@ -1153,7 +1183,7 @@ fn make_android_base(name: &str) -> Result<()> {
     say!("made the base AVD {name} ({package}), booting it once for its snapshot");
     let port = free_emulator_port()?;
     let serial = format!("emulator-{port}");
-    let mut emulator = start_emulator(name, port, &[], None, None)?;
+    let mut emulator = start_emulator(name, port, guest_mb, &[], None, None)?;
     wait_android_boot(&serial, &mut emulator)?;
     capture(&adb_path()?, &["-s", &serial, "emu", "kill"]);
     // The emulator writes the snapshot while it exits.
@@ -1205,13 +1235,13 @@ const SETTLE_BEFORE_SNAPSHOT: Duration = Duration::from_secs(3);
 
 /// Boots the base once on this renderer and saves that state under the renderer's snapshot name, next to the base's
 /// own. Nothing is saved on exit, so the base's own snapshot stays as it is.
-fn make_snapshot(base: &str, gpu: Gpu, name: &str, display: Option<&Display>) -> Result<()> {
+fn make_snapshot(base: &str, gpu: Gpu, name: &str, guest_mb: u32, display: Option<&Display>) -> Result<()> {
     let started = Instant::now();
     let port = free_emulator_port()?;
     let serial = format!("emulator-{port}");
     let mut arguments = gpu.emulator_arguments(true).to_vec();
     arguments.extend(["-no-snapshot-load", "-no-snapshot-save"]);
-    let mut emulator = start_emulator(base, port, &arguments, Some(gpu), display)?;
+    let mut emulator = start_emulator(base, port, guest_mb, &arguments, Some(gpu), display)?;
     wait_android_boot(&serial, &mut emulator)?;
     std::thread::sleep(SETTLE_BEFORE_SNAPSHOT);
     let adb = adb_path()?;
@@ -1614,6 +1644,25 @@ pub fn devices(args: &mut Args) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_android_up_starts_the_guest_at_1792_mb_with_lowram() {
+        let unset = crate::args::parse(&["up".into(), "--platform".into(), "android".into()]).unwrap();
+        let guest_mb = unset.guest_memory.unwrap_or(ANDROID_GUEST_MB);
+        assert_eq!(guest_memory_arguments(guest_mb), ["-lowram", "-memory", "1792"]);
+        let asked =
+            crate::args::parse(&["up".into(), "--platform".into(), "android".into(), "--memory".into(), "2560".into()]);
+        assert_eq!(guest_memory_arguments(asked.unwrap().guest_memory.unwrap()), ["-lowram", "-memory", "2560"]);
+        // 1024 left 174 MB free in the guest and 101 low-memory kills at boot: lower is refused by the parser.
+        assert!(crate::args::parse(&[
+            "up".into(),
+            "--platform".into(),
+            "android".into(),
+            "--memory".into(),
+            "512".into()
+        ])
+        .is_err());
+    }
 
     #[test]
     #[cfg(unix)]

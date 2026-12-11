@@ -49,6 +49,8 @@ pub struct Args {
     pub wait_network: bool,
     /// `up --port`: the emulator's console port, instead of the first free one from 5560.
     pub port: Option<u16>,
+    /// `up --memory`: the Android guest's RAM in MB, instead of ddp's default.
+    pub guest_memory: Option<u32>,
     pub name: Option<String>,
     pub on: Option<String>,
     pub action: Option<String>,
@@ -236,7 +238,9 @@ pub fn parser() -> Command {
             .arg(flag("slim", "the default, kept for callers that pass it: Android turns the built-in apps off after the boot, iOS the background services from the first boot"))
             .arg(flag("full", "keep the device stock. Android: the built-in apps stay on (search, assistant, messages, Chrome, the dialer...); by default they are turned off after the boot, so their background work does not take CPU from the tests. iOS: about 175 background services stay on (Siri, widgets, iCloud, Spotlight...); by default they are off from the first boot (simslim measured 4.0 GB down to 0.9 GB per simulator)").conflicts_with("slim"))
             .arg(opt("keep", "what slim leaves on, comma separated. Android: categories (browser, assistant, phone, google, files, system) or packages (com.android.chrome). iOS: categories (push and StoreKit are in store, universal links in web) or launchd labels (com.apple.apsd)").conflicts_with("full"))
-            .arg(flag("wait-network", "Android: return only once the guest has a network address of its own (from the snapshot it comes 7 to 15 s after the boot), up to 30 s; kept for a restart"))
+            .arg(opt("memory", "Android: the guest's RAM in MB (default 1792, started with -lowram so the emulator keeps it instead of raising it to 2560; an app's full test set passed the same at 1792, with 0.5 to 0.9 GB less host memory per emulator); kept for a restart")
+                .value_parser(clap::value_parser!(u32).range(1024..)))
+            .arg(flag("wait-network","Android: return only once the guest has a network address of its own (from the snapshot it comes 7 to 15 s after the boot), up to 30 s; kept for a restart"))
             .arg(opt("port", "Android: the emulator's console port, even, 5554 to 5682 (default: the first free one from 5560)")
                 .value_parser(clap::value_parser!(u16))))
         .subcommand(sub("down", "shut down and remove a device `ddp up` made (default: the session's)")
@@ -581,6 +585,7 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         keep: if command == "up" { string(m, "keep") } else { None },
         wait_network: command == "up" && boolean(m, "wait-network"),
         port: number::<u16>(m, "port"),
+        guest_memory: if command == "up" { number::<u32>(m, "memory") } else { None },
         name: string(m, "name"),
         on: string(m, "on"),
         action: string(m, "action"),

@@ -36,12 +36,6 @@ fn megabytes(text: &str, bare_mb: f64) -> Option<u64> {
     number.trim().parse::<f64>().ok().filter(|n| *n >= 0.0).map(|n| (n * unit_mb) as u64)
 }
 
-/// The guest RAM in an AVD's `config.ini` (`hw.ramSize=2G`, or megabytes without a unit).
-fn guest_ram_mb(config: &str) -> Option<u64> {
-    let value = config.lines().find_map(|line| line.strip_prefix("hw.ramSize"))?;
-    megabytes(value.trim_start().strip_prefix('=')?, 1.0)
-}
-
 fn gigabytes(mb: u64) -> String {
     format!("{:.1} GB", mb as f64 / 1024.0)
 }
@@ -54,22 +48,18 @@ pub fn no_bar(bar: &str) -> bool {
 /// Stops `ddp up` before the boot when less memory is available than the emulator needs (its guest RAM plus
 /// headroom, or the bar `--min-free` sets; 0 for none), or while the host is stalled on memory. With `clean`, the
 /// idle Gradle daemons are ended first and the memory read again. Silent where the amounts cannot be read.
-pub fn guard(avd: &str, min_free: Option<&str>, clean: bool) -> Result<()> {
-    let guest = crate::up::avd_folder(avd)
-        .and_then(|folder| std::fs::read_to_string(folder.join("config.ini")).ok())
-        .and_then(|config| guest_ram_mb(&config));
-    let (needed, why) = match (min_free, guest) {
-        (Some(bar), _) => {
+pub fn guard(avd: &str, guest_mb: u64, min_free: Option<&str>, clean: bool) -> Result<()> {
+    let (needed, why) = match min_free {
+        Some(bar) => {
             let Some(bar) = megabytes(bar, 1024.0) else {
                 fail!(format!("--min-free takes gigabytes (8, 7.5, 6000m), not '{bar}'"), "bad_value", "--min-free 8");
             };
             (bar, "--min-free".to_string())
         }
-        (None, Some(guest)) => (
-            guest + HEADROOM_MB,
-            format!("{} for {avd}'s guest and {} beside it", gigabytes(guest), gigabytes(HEADROOM_MB)),
+        None => (
+            guest_mb + HEADROOM_MB,
+            format!("{} for {avd}'s guest and {} beside it", gigabytes(guest_mb), gigabytes(HEADROOM_MB)),
         ),
-        (None, None) => (0, String::new()),
     };
     if min_free.is_some() && needed == 0 {
         return Ok(());
@@ -301,10 +291,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_sizes_as_the_avd_and_the_option_write_them() {
-        assert_eq!(guest_ram_mb("hw.lcd.width=1080\nhw.ramSize=2G\n"), Some(2048));
-        assert_eq!(guest_ram_mb("hw.ramSize = 1536\n"), Some(1536));
-        assert_eq!(guest_ram_mb("hw.lcd.width=1080\n"), None);
+    fn reads_sizes_as_the_option_writes_them() {
         assert_eq!(megabytes("8", 1024.0), Some(8192));
         assert_eq!(megabytes("7.5g", 1024.0), Some(7680));
         assert_eq!(megabytes("6000m", 1024.0), Some(6000));
