@@ -6,6 +6,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Added
 
+- `ddp toggle <element> on|off` sets a switch, checkbox or radio with one real touch and reads the state back from the app, so a touch the app ignores is a failure, not a success. A row with one control inside counts as that control. Nothing is touched when the element is already in that state, and an element with no on or off the app reports is refused. Both libraries now send `checked` for the elements that have one, and the live `tree` marks it.
 - `ddp set fold closed|half|open|<degrees>` turns the hinge of an Android foldable emulator and says the posture the system took (CLOSED, HALF_OPENED, OPENED, from `dumpsys device_state`). Closing brings up Android's keyguard ("swipe up to continue"); the line says so and gives the step that dismisses it. A device without a hinge is refused (`no_hinge`), and so is the simulator.
 - A Claude Code plugin in the repository (`.claude-plugin/`): it carries the `ddp` skill, which points the agent at the guides of the installed CLI. No MCP server in it; the CLI is cheaper in tokens where the agent can run commands.
 - An emulator that died or froze after its log said a thread hung says how this host stands on memory (available, swap, stall time).

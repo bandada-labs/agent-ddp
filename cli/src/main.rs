@@ -67,6 +67,7 @@ fn handler(command: &str) -> fn(&mut Args) -> Result<i32> {
         "read" => summary::read,
         "check" => run_check,
         "tap" => hit::tap,
+        "toggle" => hit::toggle,
         "activate" => |args| crate::runner::activate(args),
         "type" => device::type_text,
         "press" => device::press,

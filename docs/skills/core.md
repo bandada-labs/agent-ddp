@@ -126,6 +126,7 @@ ddp watch @e3 --until 'alpha>0.9'
 ```
 ddp tap @e3                      # a real touch, once the app's hit test says it reaches @e3; prints what changed
 ddp swipe list 0,100             # also drag, double-tap, long-press; places are elements or x,y
+ddp toggle @e5 on                # a switch, checkbox or radio: one touch, then the on or off the app reports
 ddp activate @e3                 # its accessibility action, as VoiceOver or TalkBack press it, no touch
 ddp check tappable               # controls a touch does not reach (disabled, covered, outside or taken by their parent), no touching
 ddp type "ana@example.com" --into @e5   # tap the field, then type as the keyboard does

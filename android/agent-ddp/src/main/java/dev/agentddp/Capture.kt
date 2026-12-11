@@ -37,6 +37,7 @@ import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -183,6 +184,7 @@ internal class Capture(private val density: Float) {
             if (view.isClickable && view.hasOnClickListeners()) put("tap", true)
             if (!view.isEnabled) put("disabled", true)
             put("role", viewRole(view))
+            (view as? CompoundButton)?.let { put("checked", it.isChecked) }
         })
         targets.add(Target(view, null))
         return elements.length() - 1
@@ -231,6 +233,21 @@ internal class Capture(private val density: Float) {
             config.getOrNull(SemanticsProperties.Heading) != null -> "heading"
             config.getOrNull(SemanticsProperties.Text) != null -> "StaticText"
             else -> "generic"
+        }
+    }
+
+    /**
+     * On or off as TalkBack reads it, for `ddp toggle`: a switch or checkbox's toggleable state ("mixed" when it is
+     * neither), a radio's selected. Nothing for any other node, so no state is ever guessed.
+     */
+    private fun checkedOf(node: SemanticsNode): Any? {
+        val config = node.config
+        return when (config.getOrNull(SemanticsProperties.ToggleableState)) {
+            ToggleableState.On -> true
+            ToggleableState.Off -> false
+            ToggleableState.Indeterminate -> "mixed"
+            null -> config.getOrNull(SemanticsProperties.Selected)
+                ?.takeIf { config.getOrNull(SemanticsProperties.Role) == Role.RadioButton }
         }
     }
 
@@ -298,6 +315,7 @@ internal class Capture(private val density: Float) {
                     if (touch != frame) put("touch", rectArray(touch))
                 }
                 if (node.config.getOrNull(SemanticsProperties.Disabled) != null) put("disabled", true)
+                checkedOf(node)?.let { put("checked", it) }
             })
             targets.add(Target(composeView!!, layout))
         }

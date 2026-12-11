@@ -37,7 +37,20 @@ enum AccessibilityReader {
         if !object.accessibilityTraits.intersection([.button, .link, .adjustable]).isEmpty { element["tap"] = true }
         if object.accessibilityTraits.contains(.notEnabled) { element["disabled"] = true }
         element["role"] = role(of: object)
+        if let checked = checked(of: object) { element["checked"] = checked }
         return element
+    }
+
+    /// On or off as VoiceOver reads it, for `ddp toggle`: a UISwitch's isOn, else a toggle's value, "1" or "0" (the
+    /// toggle trait comes with iOS 17). Nothing for any other element or value, so no state is ever guessed.
+    static func checked(of object: NSObject) -> Bool? {
+        if let control = object as? UISwitch { return control.isOn }
+        guard #available(iOS 17, *), object.accessibilityTraits.contains(.toggleButton) else { return nil }
+        switch object.accessibilityValue {
+        case "1": return true
+        case "0": return false
+        default: return nil
+        }
     }
 
     /// The accessibility element named by id or label, for `ddp eval`.

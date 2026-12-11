@@ -435,6 +435,9 @@ class FakeApp:
         self.locked, self.menu, self.windows, self.modal = False, False, False, False
         self.scrolls, self.save_late, self.late_id, self.status = False, 0, False, False
         self.panned = False
+        # A settings row with its switch inside (None: not on screen), a checkbox neither on nor off, and a switch
+        # whose touch the app ignores.
+        self.notify, self.notify_stuck = None, False
         # A list of 50 messages that a finger moves by as far as it went, as a list that does not fling.
         self.feed, self.feed_offset = False, 0
         self.frozen = False  # the main thread blocked: the header, then no frames
@@ -461,6 +464,10 @@ class FakeApp:
                     {"id": "locked", "label": "Locked", "tap": True, "frame": [0, 60, 100, 30]},
                     # Reached, but a parent takes the touch on its way.
                     {"id": "row", "label": "Row", "tap": True, "frame": [0, 130, 100, 30]}]
+        if self.notify is not None:
+            elements += [{"id": "notify-row", "label": "Notifications", "tap": True, "frame": [0, 300, 300, 60]},
+                         {"id": "notify", "role": "switch", "tap": True, "frame": [240, 310, 50, 40], "checked": self.notify},
+                         {"id": "agree", "role": "checkbox", "tap": True, "frame": [0, 400, 40, 40], "checked": "mixed"}]
         if self.panned:
             # The keyboard panned the window: this one is above its top edge. The fake's hit test still gives it a
             # point, as the Android library up to 0.5.0 did.
@@ -540,9 +547,9 @@ class FakeApp:
                 elif method == "screen.hit":
                     misses = {"locked": ("covered", "scrim"), "row": ("intercepted", "BlockingLayout (onInterceptTouchEvent)")}
                     hits = [{**e, "points": 0, "reason": misses[e["id"]][0], "by": misses[e["id"]][1]} if e["id"] in misses else
-                            {**e, "points": 9, "point": [50, 25]}
+                            {**e, "points": 9, "point": [265, 330] if e["id"] == "notify" else [50, 25]}
                             for e in self.frame(0)["elements"] if e.get("tap")]
-                    result = {"elements": [h for h in hits if params.get("id") in (None, h["id"], h["label"])]}
+                    result = {"elements": [h for h in hits if params.get("id") in (None, h["id"], h.get("label"))]}
                 elif method == "screen.pixels":
                     # 4x2 pixels per rectangle: blue on top, white below. Answered like screen.pixels in both libraries.
                     pixels = base64.b64encode(bytes([0, 0, 255, 255] * 4 + [255, 255, 255, 255] * 4)).decode()
@@ -612,6 +619,9 @@ class FakeApp:
                     self.touches.append((params["phase"], round(params["x"]), round(params["y"]), clock.monotonic()))
                     if params["phase"] == "down" and params["x"] < 100 and params["y"] < 50:
                         self.tapped_at = self.stream_index
+                    if params["phase"] == "up" and self.notify is not None and not self.notify_stuck and \
+                            240 <= params["x"] <= 290 and 310 <= params["y"] <= 350:
+                        self.notify = not self.notify
                     if params["phase"] == "up" and self.feed:
                         down = next(t for t in reversed(self.touches) if t[0] == "down")
                         self.feed_offset = max(0, min(100 + 60 * 50 - 844, self.feed_offset + down[2] - round(params["y"])))
@@ -766,6 +776,33 @@ with tempfile.TemporaryDirectory() as directory:
     assert tappable.returncode == 1 and "COVERED locked: covered by scrim" in tappable.stdout and \
         "INTERCEPTED row: taken first by a parent's BlockingLayout (onInterceptTouchEvent)" in tappable.stdout and \
         "1 of 3 controls take a touch" in tappable.stdout, tappable.stdout + tappable.stderr
+    # toggle: one touch on the control, then the state the app reports; a row's one switch is the control.
+    app.notify, touches_before = False, len(app.touches)
+    turned = ddp_in(directory, "toggle", "notify", "on")
+    assert turned.returncode == 0 and "turned notify on at (265, 330); the app reports it on" in turned.stdout and app.notify, \
+        turned.stdout + turned.stderr
+    touches_before = len(app.touches)
+    already = ddp_in(directory, "toggle", "notify", "on")
+    assert "notify is already on" in already.stdout and len(app.touches) == touches_before, already.stdout + already.stderr
+    marked = ddp_in(directory, "tree", "-i").stdout
+    assert re.search(r"@e\d+ notify \[240, 310, 50, 40\] checked\n", marked) and \
+        re.search(r"@e\d+ agree \[0, 400, 40, 40\] mixed\n", marked) and "Notifications\" [0, 300, 300, 60]\n" in marked, marked
+    by_row = ddp_in(directory, "toggle", "Notifications", "off")
+    assert by_row.returncode == 0 and "turned Notifications (notify) off" in by_row.stdout and app.notify is False, \
+        by_row.stdout + by_row.stderr
+    # No state the app reports, or a state that is neither: refused before any touch.
+    touches_before = len(app.touches)
+    stateless = ddp_in(directory, "toggle", "button", "on")
+    assert stateless.returncode == 1 and "button has no on or off the app reports" in stateless.stderr, stateless.stderr
+    mixed = ddp_in(directory, "toggle", "agree", "on")
+    assert mixed.returncode == 1 and "agree is mixed: neither on nor off" in mixed.stderr and len(app.touches) == touches_before, \
+        mixed.stderr
+    # The touch lands but the app keeps it off: a failure, never "turned on".
+    app.notify_stuck = True
+    stuck = ddp_in(directory, "toggle", "notify", "on")
+    assert stuck.returncode == 1 and "the app still reports it off after 2000ms" in stuck.stderr and "turned" not in stuck.stdout, \
+        stuck.stdout + stuck.stderr
+    app.notify, app.notify_stuck = None, False
     # No part of the element is inside the window: no finger gets there, so tap refuses whatever the hit test says,
     # says which way to bring it in, and check tappable does not count it (content scrolled out is no problem).
     app.panned = True

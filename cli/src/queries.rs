@@ -206,7 +206,7 @@ pub fn tree(args: &mut Args) -> Result<i32> {
                     ("depth", json!(depth)),
                     ("parent", parents[&key].clone().map(Value::from).unwrap_or(Value::Null)),
                 ]);
-                for field in ["id", "label", "frame", "tap", "touch"] {
+                for field in ["id", "label", "frame", "tap", "touch", "checked"] {
                     if let Some(value) = e.get(field).filter(|v| !v.is_null()) {
                         row[field] = value.clone();
                     }
@@ -253,7 +253,14 @@ pub fn tree(args: &mut Args) -> Result<i32> {
             String::new()
         };
         let indent = "  ".repeat(*depth);
-        say!("{indent}{} {key}{label} {}", refs[&key], py::str(&element["frame"]));
+        // Where the app reports one, the state as the tree without the library marks it.
+        let checked = match &element["checked"] {
+            Value::Bool(true) => " checked".to_string(),
+            Value::Bool(false) => " unchecked".to_string(),
+            Value::String(state) => format!(" {state}"),
+            _ => String::new(),
+        };
+        say!("{indent}{} {key}{label} {}{checked}", refs[&key], py::str(&element["frame"]));
         if !args.interactive {
             for node in frame.owned(Some(&key)) {
                 say!("{indent}  {}", describe_node(node));

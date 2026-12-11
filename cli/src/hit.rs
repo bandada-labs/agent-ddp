@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// How long `tap` waits for an element to stop moving, become enabled or come out from under a cover.
 const TAP_WAIT_MS: u64 = 2000;
+/// How long `toggle` waits for the app to report the new state after the touch.
+const TOGGLE_WAIT_MS: u64 = 2000;
 /// How long `tap` looks for a change on screen after the touch.
 const CHANGE_WAIT_MS: u64 = 1000;
 const POLL_MS: u64 = 50;
@@ -77,6 +79,129 @@ pub fn tap(args: &mut Args) -> Result<i32> {
     let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
     say!("tapped {key} at ({x:.0}, {y:.0}){notes}; {outcome}");
     Ok(0)
+}
+
+/// Live: turn a switch, checkbox or radio on or off with one real touch, then read the state back from the app. The
+/// control is the element itself, or the one element inside it with a state (a settings row and its switch; the idea
+/// comes from mobai-e2e's controlOf). An element the app gives no on or off is refused: a touch alone proves nothing.
+pub fn toggle(args: &mut Args) -> Result<i32> {
+    let session = require_session()?;
+    let key = args.id.clone().unwrap_or_default();
+    let wanted = match args.value.as_deref() {
+        Some("on") => true,
+        Some("off") => false,
+        _ => fail!("toggle needs on or off after the element", "bad_value", format!("ddp toggle {key} on")),
+    };
+    let before = snapshot_live(&session)?;
+    let frame = before.frames.last().unwrap();
+    let Some(element) = frame.named(&key).cloned() else {
+        return Err(missing_element(frame, &key, "ddp tree -i"));
+    };
+    let control = checked_control(frame, &element, &key, before.tolerance)?;
+    let control_key = element_key(&control);
+    let shown = if control_key == element_key(&element) { key.clone() } else { format!("{key} ({control_key})") };
+    let Some(now) = control["checked"].as_bool() else {
+        fail!(
+            format!(
+                "{shown} is {}: neither on nor off, so ddp cannot say what one touch does",
+                py::str(&control["checked"])
+            ),
+            "mixed_state",
+            format!("ddp tap {key}, then ddp tree --id {control_key}")
+        );
+    };
+    if now == wanted {
+        say!("{shown} is already {}", on_off(wanted));
+        return Ok(0);
+    }
+    if !wanted && control["role"] == "radio" {
+        fail!(
+            format!("{shown} is a radio: it turns off when another one of its group turns on"),
+            "radio_off",
+            "ddp toggle <another radio> on"
+        );
+    }
+    let mut link = open(&session)?;
+    let (hit, _) = wait_until_tappable(&mut link, "toggle", &control_key, &control, window_size(&before.header))?;
+    let at = (f(&hit["point"][0]), f(&hit["point"][1]));
+    touch(&mut link, at)?;
+    link.close();
+    let deadline = Instant::now() + Duration::from_millis(TOGGLE_WAIT_MS);
+    loop {
+        let reported = frame_now(&session)?.element(&control_key).map(|e| e["checked"].clone());
+        if reported.as_ref().and_then(Value::as_bool) == Some(wanted) {
+            say!(
+                "turned {shown} {} at ({:.0}, {:.0}); the app reports it {}",
+                on_off(wanted),
+                at.0,
+                at.1,
+                on_off(wanted)
+            );
+            return Ok(0);
+        }
+        if Instant::now() >= deadline {
+            let still = match reported {
+                None => "it is gone from the screen".to_string(),
+                Some(Value::Bool(state)) => format!("the app still reports it {}", on_off(state)),
+                Some(other) => format!("the app reports it {}", py::str(&other)),
+            };
+            fail!(
+                format!("tapped {shown} at ({:.0}, {:.0}), {still} after {TOGGLE_WAIT_MS}ms", at.0, at.1),
+                "not_toggled",
+                format!("ddp tree --id {control_key}, or ddp check tappable")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS));
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// The element `toggle` touches: the one asked for when the app gives it a state, else the only element inside it
+/// that has one. Several inside, or none, is refused with what is there.
+fn checked_control(frame: &Frame, element: &Value, key: &str, tolerance: f64) -> Result<Value> {
+    if element.get("checked").is_some_and(|state| !state.is_null()) {
+        return Ok(element.clone());
+    }
+    let parents = crate::queries::parents(frame, tolerance);
+    let outer = element_key(element);
+    let inside_outer = |mut inner: String| {
+        while let Some(Some(parent)) = parents.get(&inner) {
+            if *parent == outer {
+                return true;
+            }
+            inner = parent.clone();
+        }
+        false
+    };
+    let inside: Vec<&Value> = frame
+        .elements()
+        .iter()
+        .filter(|e| e.get("checked").is_some_and(|state| !state.is_null()) && inside_outer(element_key(e)))
+        .collect();
+    match inside.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => fail!(
+            format!("{key} has no on or off the app reports, nor anything inside it that has one"),
+            "no_checked_state",
+            format!("ddp tree --within {key}; ddp tap {key} touches it without the check")
+        ),
+        many => fail!(
+            format!(
+                "{key} holds {} controls with an on or off: {}",
+                many.len(),
+                many.iter().map(|e| element_key(e)).collect::<Vec<_>>().join(", ")
+            ),
+            "ambiguous_control",
+            "ddp toggle <one of them> on"
+        ),
+    }
 }
 
 /// Live: every control on screen, checked with the app's hit test. Nothing is touched.
