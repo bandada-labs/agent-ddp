@@ -16,6 +16,7 @@ struct DDPSampleApp: App {
     private let showsMedia = CommandLine.arguments.contains("-media")
     // `-list` opens a long list, for `ddp perf` while it scrolls.
     private let showsList = CommandLine.arguments.contains("-list")
+    private let showsToggles = CommandLine.arguments.contains("-toggles")
 
     init() {
         guard !CommandLine.arguments.contains("-noDDP") else { return }
@@ -67,7 +68,7 @@ struct DDPSampleApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if showsSpinner { SpinnerView() } else if showsMedia { PlayerView() } else if showsList { LongListView() } else { ContentView() }
+            if showsSpinner { SpinnerView() } else if showsMedia { PlayerView() } else if showsList { LongListView() } else if showsToggles { TogglesView() } else { ContentView() }
         }
     }
 }
@@ -106,6 +107,30 @@ struct SpinnerView: View {
         }
         .padding(24)
     }
+}
+
+/// For `ddp toggle`: a SwiftUI Toggle, one whose app keeps it off, and a UIKit switch.
+struct TogglesView: View {
+    @State private var wifi = false
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Toggle("Wi-Fi", isOn: $wifi).accessibilityIdentifier("wifi")
+            Toggle("Locked", isOn: .constant(false)).accessibilityIdentifier("locked")
+            UIKitSwitch().frame(width: 60, height: 40)
+        }
+        .padding(24)
+    }
+}
+
+struct UIKitSwitch: UIViewRepresentable {
+    func makeUIView(context: Context) -> UISwitch {
+        let control = UISwitch()
+        control.accessibilityIdentifier = "airplane"
+        return control
+    }
+
+    func updateUIView(_ control: UISwitch, context: Context) {}
 }
 
 /// A thousand rows to scroll through, for `ddp perf`.
