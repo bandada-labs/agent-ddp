@@ -47,6 +47,8 @@ pub struct Args {
     pub keep: Option<String>,
     /// `up --wait-network`: return only once the emulator's guest has a network address of its own.
     pub wait_network: bool,
+    /// `up --file-backed`: boot from a snapshot whose RAM the emulator maps from a file, shared between emulators.
+    pub file_backed: bool,
     /// `up --port`: the emulator's console port, instead of the first free one from 5560.
     pub port: Option<u16>,
     /// `up --memory`: the Android guest's RAM in MB, instead of ddp's default.
@@ -243,6 +245,7 @@ pub fn parser() -> Command {
             .arg(opt("keep", "what slim leaves on, comma separated. Android: categories (browser, assistant, phone, google, files, system) or packages (com.android.chrome). iOS: categories (push and StoreKit are in store, universal links in web) or launchd labels (com.apple.apsd)").conflicts_with("full"))
             .arg(opt("memory", "Android: the guest's RAM in MB (default 1792, started with -lowram so the emulator keeps it instead of raising it to 2560; an app's full test set passed the same at 1792, with 0.5 to 0.9 GB less host memory per emulator); kept for a restart")
                 .value_parser(clap::value_parser!(u32).range(1024..)))
+            .arg(flag("file-backed", "Android, with --gpu host or vulkan: boot from a snapshot whose RAM the emulator maps from a file, so emulators from it share its clean pages (two measured 4.1 GB instead of 6.6 GB); each renderer gets a base of its own next to the base (<base>_vulkan, <base>_host) made on first use; off by default, as the emulator marks the feature unstable; kept for a restart"))
             .arg(flag("wait-network","Android: return only once the guest has a network address of its own (from the snapshot it comes 7 to 15 s after the boot), up to 30 s; kept for a restart"))
             .arg(opt("port", "Android: the emulator's console port, even, 5554 to 5682 (default: the first free one from 5560)")
                 .value_parser(clap::value_parser!(u16))))
@@ -596,6 +599,7 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         clean: command == "up" && boolean(m, "clean"),
         keep: if command == "up" { string(m, "keep") } else { None },
         wait_network: command == "up" && boolean(m, "wait-network"),
+        file_backed: command == "up" && boolean(m, "file-backed"),
         port: number::<u16>(m, "port"),
         guest_memory: if command == "up" { number::<u32>(m, "memory") } else { None },
         name: string(m, "name"),

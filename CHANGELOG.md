@@ -17,9 +17,12 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 - `ddp up` on Android turns the emulator's built-in apps off after the boot, `--keep <category|pkg,...>` leaves some on (categories: browser, assistant, phone, google, files, system; an unknown name is refused before the boot) and `--full` leaves them all on. An idle emulator used about a third of the CPU with them off, and an app's full test set passed the same. `--slim` asks for the default by name.
 - `ddp up --platform ios` boots the clone slim: about 175 background services (Siri, widgets, Spotlight, iCloud and others) stay off from the first boot, which simslim measured at 0.9 GB per simulator instead of 4.0 GB. The base stays stock. `--keep <category|label,...>` leaves some on and `--full` all. The service table and the way it is applied come from simslim (MIT, see NOTICE). Runtimes before iOS 18.5 boot stock and the line says why.
 - `ddp scroll` with the Android library: the same slow finger as without it, through the library's touch, and `scroll --to <text>` stops when the app's frames draw the element on screen. Before, it was refused with the library, and an agent had to swipe and look again by hand. With the iOS library it is still refused until it is checked on a simulator.
+- `ddp up --file-backed` (Android, with `--gpu host` or `vulkan`, off by default) boots from a snapshot whose RAM the emulator maps from a file, so emulators from it share its clean pages: 2333 MB Pss each instead of 2520 for two slim emulators at 1792 MB, and a 5 s boot. Each renderer gets a base of its own (`<base>_vulkan`, `<base>_host`) made on first use, since the emulator maps only a quickboot snapshot, never a named one. A restart keeps it.
 - `ddp up --wait-network` (Android) returns only once the emulator has a network address, up to 30 s: from the snapshot it comes 7 to 15 s after the boot, and calls made before it fail. Without the flag the `up` line says `network up` or `network not up yet`.
 
 ### Changed
+
+- With `--json`, the lines `ddp up` prints while it makes a base or a snapshot go to stderr, so stdout holds only the answer.
 
 - `ddp up --base <name>` refuses a base that does not exist (`unknown_base`) instead of making a new AVD under that name and booting it. Only ddp's own base is made on first use.
 - `ddp up --port` refuses a port listed in `~/.ddp/kept-ports` (`port_kept`).

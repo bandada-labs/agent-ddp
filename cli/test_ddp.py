@@ -1461,6 +1461,10 @@ with tempfile.TemporaryDirectory() as directory:
     # --gpu is the Android emulator's: a simulator has no such choice.
     ios_gpu = ddp_in(directory, "up", "--platform", "ios", "--gpu", "host", env=up_home)
     assert ios_gpu.returncode == 1 and "--gpu is for the Android emulator" in ios_gpu.stderr, ios_gpu.stderr
+    # --file-backed replaces a renderer's snapshot: without the card there is none, so it is refused before any boot.
+    for gpu in ([], ["--gpu", "software"]):
+        unbacked = json.loads(ddp_in(directory, "up", "--platform", "android", *gpu, "--file-backed", "--json", env=up_home).stdout)
+        assert unbacked["code"] == "bad_option" and "--file-backed needs --gpu host or vulkan" in unbacked["error"], unbacked
     # Slim is the default on both; --full opts out. On iOS --keep names categories or launchd labels of the table,
     # checked before anything else, so an unknown one is refused anywhere with the table to choose from.
     ios_keep = ddp_in(directory, "up", "--platform", "ios", "--keep", "store,nothing", env=up_home)

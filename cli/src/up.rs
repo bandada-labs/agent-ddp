@@ -22,6 +22,13 @@ const ANDROID_BASE: &str = "ddp_base";
 /// The Android guest's RAM, in MB. The emulator raises anything under 2560 to 2560 unless it is started with -lowram;
 /// at 1792 an app's full test set passed the same as at 2560, with 0.5 to 0.9 GB less host memory per emulator.
 const ANDROID_GUEST_MB: u32 = 1792;
+
+/// A line about work done on the way to the device: with --json stdout holds only the answer, so it goes to stderr.
+macro_rules! progress {
+    ($($arg:tt)*) => {
+        if ctx().json { crate::warn!($($arg)*) } else { say!($($arg)*) }
+    };
+}
 const IOS_RUN_PREFIX: &str = "ddp-run-";
 /// Emulator console ports ddp may take. 5554-5558 are left to people and other tools.
 const ANDROID_PORTS: std::ops::RangeInclusive<u16> = 5560..=5680;
@@ -139,6 +146,13 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             "ddp up --platform ios"
         );
     }
+    if args.file_backed && !gpu.is_some_and(Gpu::on_the_card) {
+        fail!(
+            "--file-backed needs --gpu host or vulkan: it replaces the renderer's snapshot, and only those have one",
+            "bad_option",
+            "ddp up --platform android --gpu vulkan --file-backed"
+        );
+    }
     if args.hwui.is_some() && platform == "ios" {
         fail!("--hwui is for Android: debug.hwui.renderer is its property", "bad_option", "ddp up --platform ios");
     }
@@ -156,6 +170,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             keep: args.keep.as_deref(),
             wait_network: args.wait_network,
             memory: args.guest_memory.unwrap_or(ANDROID_GUEST_MB),
+            file_backed: args.file_backed,
         };
         up_android(&asked, args.port.map(asked_port).transpose()?)?
     };
@@ -189,6 +204,9 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     }
     if args.wait_network {
         device["wait_network"] = json!(true);
+    }
+    if args.file_backed {
+        device["file_backed"] = json!(true);
     }
     if let Some(port) = args.port {
         device["port"] = json!(port);
@@ -237,7 +255,18 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
 fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
     if json {
         let mut answer = json!({"platform": device["platform"], "device": device["device"], "seconds": seconds});
-        for key in ["boot", "renderer", "hwui", "port", "off", "services_off", "services_slim", "slim_by", "network"] {
+        for key in [
+            "boot",
+            "file_backed_base",
+            "renderer",
+            "hwui",
+            "port",
+            "off",
+            "services_off",
+            "services_slim",
+            "slim_by",
+            "network",
+        ] {
             if !device[key].is_null() {
                 answer[key] = device[key].clone();
             }
@@ -247,7 +276,10 @@ fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
     let draws = device["renderer"].as_str().map(|renderer| format!("; {}", drawn_with(renderer))).unwrap_or_default();
     let how = match device["boot"].as_str() {
         Some("cold") => " (cold boot)".to_string(),
-        Some(snapshot) => format!(" (from the snapshot {snapshot})"),
+        Some(snapshot) => match device["file_backed_base"].as_str() {
+            Some(base) => format!(" (from the file-backed snapshot {snapshot} of {base})"),
+            None => format!(" (from the snapshot {snapshot})"),
+        },
         None => String::new(),
     };
     let hwui = device["hwui"].as_str().map(|hwui| format!("; debug.hwui.renderer={hwui}")).unwrap_or_default();
@@ -653,6 +685,17 @@ impl Gpu {
         }
     }
 
+    /// The base of its own that `--file-backed` boots on this renderer: the emulator maps a snapshot's RAM from a file
+    /// only for a base's quickboot snapshot, never for a named one, so the renderer's state needs a base to hold it.
+    fn base_of(self, base: &str) -> String {
+        let renderer = match self {
+            Gpu::Host => "host",
+            Gpu::Vulkan => "vulkan",
+            Gpu::Software => "software",
+        };
+        format!("{base}_{renderer}")
+    }
+
     fn on_the_card(self) -> bool {
         self != Gpu::Software
     }
@@ -705,11 +748,14 @@ struct Asked<'a> {
     wait_network: bool,
     /// The guest's RAM in MB.
     memory: u32,
+    /// Boot from the renderer's own base, whose snapshot RAM the emulator maps from a file.
+    file_backed: bool,
 }
 
 /// Boots the emulator on a free port of ddp's range, or on the port given (an emulator of ddp's being started again).
 fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
-    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep, wait_network, memory } = *asked;
+    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep, wait_network, memory, file_backed } =
+        *asked;
     // Before the memory guard and the boot: a mistyped --keep costs nothing.
     let wanted_off = match slim.then(|| android_slim::wanted_off(keep)) {
         Some(Err(unknown)) => fail!(
@@ -734,7 +780,23 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         make_android_base(base_name, memory)?;
     }
     let on_the_card = gpu.filter(|gpu| gpu.on_the_card());
-    let mut snapshot = on_the_card.and_then(Gpu::snapshot).filter(|_| !cold);
+    let file_backed_base = match on_the_card.filter(|_| file_backed && !cold) {
+        Some(gpu) => {
+            let renderer_base = gpu.base_of(base_name);
+            match ready_file_backed_base(base_name, &renderer_base, gpu, memory, display.as_ref()) {
+                Ok(()) => Some(renderer_base),
+                Err(not_made) => {
+                    crate::warn!(
+                        "ddp: no file-backed base {renderer_base}, so the usual snapshot: {}",
+                        not_made.message
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let mut snapshot = on_the_card.and_then(Gpu::snapshot).filter(|_| !cold && file_backed_base.is_none());
     if let (Some(gpu), Some(name)) = (on_the_card, snapshot) {
         if !has_snapshot(base_name, name) {
             // Without its snapshot the run still starts, cold as before.
@@ -749,22 +811,28 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         None => free_emulator_port()?,
     };
     let serial = format!("emulator-{port}");
+    let boot_avd = file_backed_base.as_deref().unwrap_or(base_name);
+    let from_a_snapshot = snapshot.is_some() || file_backed_base.is_some();
     let mut arguments = vec!["-read-only"];
-    arguments.extend(gpu.map(|gpu| gpu.emulator_arguments(snapshot.is_some())).unwrap_or_default());
+    arguments.extend(gpu.map(|gpu| gpu.emulator_arguments(from_a_snapshot)).unwrap_or_default());
     match snapshot {
         Some(name) => arguments.extend(["-snapshot", name, "-no-snapshot-save"]),
+        // The renderer's base boots from its own quickboot snapshot, the one the emulator can map from a file.
+        None if file_backed_base.is_some() => arguments.push("-no-snapshot-save"),
         // The base's own snapshot holds the renderer it was saved with: on the card without one, the boot is cold.
         None if cold || on_the_card.is_some() => arguments.push("-no-snapshot"),
         None => {}
     }
-    let mut emulator = start_emulator(base_name, port, memory, &arguments, gpu, display.as_ref())?;
+    let mut emulator =
+        start_emulator(boot_avd, port, memory, &arguments, gpu, display.as_ref(), file_backed_base.is_some())?;
     let adb = adb_path()?;
     wait_android_boot(&serial, &mut emulator)?;
     let said = std::fs::read_to_string(&emulator.log_file).unwrap_or_default();
     let loaded = loaded_snapshot(&said);
-    if let Some(name) = snapshot.filter(|name| loaded.as_deref() != Some(name)) {
+    let expected = snapshot.or(file_backed_base.as_ref().map(|_| QUICKBOOT_SNAPSHOT));
+    if let Some(name) = expected.filter(|name| loaded.as_deref() != Some(name)) {
         // The emulator turns a snapshot down when it or the driver changed since. Removed, so the next up makes it again.
-        if let Some(folder) = avd_folder(base_name) {
+        if let Some(folder) = avd_folder(boot_avd) {
             let _ = std::fs::remove_dir_all(folder.join("snapshots").join(name));
         }
         crate::warn!("ddp: the emulator did not load the snapshot {name}, so this was a cold boot; the next up makes the snapshot again");
@@ -782,6 +850,9 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     let mut device = json!({"platform": "android", "device": serial, "name": base_name, "base": base_name,
         "pid": emulator.process.id(), "log": emulator.log_file.display().to_string(),
         "boot": loaded.unwrap_or_else(|| "cold".into())});
+    if let Some(renderer_base) = &file_backed_base {
+        device["file_backed_base"] = json!(renderer_base);
+    }
     if let Some(renderer) = renderer {
         device["renderer"] = json!(renderer);
     }
@@ -904,6 +975,7 @@ pub fn restart(id: &str) -> Result<()> {
         keep: old["keep"].as_str(),
         wait_network: old["wait_network"] == true,
         memory: old["memory"].as_u64().and_then(|memory| u32::try_from(memory).ok()).unwrap_or(ANDROID_GUEST_MB),
+        file_backed: old["file_backed"] == true,
     };
     let mut fresh = up_android(&asked, Some(port))?;
     // The boot the phases name stays the one `ddp up` did: a restart's time is counted where it happens.
@@ -1021,8 +1093,13 @@ fn start_emulator(
     arguments: &[&str],
     gpu: Option<Gpu>,
     display: Option<&Display>,
+    file_backed: bool,
 ) -> Result<Emulator> {
     let mut command = Command::new(sdk_tool("emulator/emulator")?);
+    if file_backed {
+        // The emulator 37 turns QuickbootFileBacked off by itself ("disabled due to stability issues") unless told.
+        command.env("ANDROID_EMU_FORCE_QUICKBOOT_FILE_BACKED", "1");
+    }
     command.args(["-avd", avd, "-port", &port.to_string(), "-no-window", "-no-audio", "-no-boot-anim"]);
     command.args(guest_memory_arguments(guest_mb));
     command.args(arguments);
@@ -1180,10 +1257,10 @@ fn make_android_base(name: &str, guest_mb: u32) -> Result<()> {
     if !made.status.success() {
         fail!(format!("avdmanager failed: {}", String::from_utf8_lossy(&made.stderr).trim()), "command_failed");
     }
-    say!("made the base AVD {name} ({package}), booting it once for its snapshot");
+    progress!("made the base AVD {name} ({package}), booting it once for its snapshot");
     let port = free_emulator_port()?;
     let serial = format!("emulator-{port}");
-    let mut emulator = start_emulator(name, port, guest_mb, &[], None, None)?;
+    let mut emulator = start_emulator(name, port, guest_mb, &[], None, None, false)?;
     wait_android_boot(&serial, &mut emulator)?;
     capture(&adb_path()?, &["-s", &serial, "emu", "kill"]);
     // The emulator writes the snapshot while it exits.
@@ -1241,7 +1318,7 @@ fn make_snapshot(base: &str, gpu: Gpu, name: &str, guest_mb: u32, display: Optio
     let serial = format!("emulator-{port}");
     let mut arguments = gpu.emulator_arguments(true).to_vec();
     arguments.extend(["-no-snapshot-load", "-no-snapshot-save"]);
-    let mut emulator = start_emulator(base, port, guest_mb, &arguments, Some(gpu), display)?;
+    let mut emulator = start_emulator(base, port, guest_mb, &arguments, Some(gpu), display, false)?;
     wait_android_boot(&serial, &mut emulator)?;
     std::thread::sleep(SETTLE_BEFORE_SNAPSHOT);
     let adb = adb_path()?;
@@ -1252,11 +1329,100 @@ fn make_snapshot(base: &str, gpu: Gpu, name: &str, guest_mb: u32, display: Optio
         let answer = format!("{}{}", saved.stdout.trim(), saved.stderr.trim());
         fail!(format!("the emulator did not save it ({answer})"), "snapshot_failed");
     }
-    say!(
+    progress!(
         "made the snapshot {name} of {base} in {}s, once: the next boots on this renderer start from it",
         seconds(started)
     );
     Ok(())
+}
+
+/// The snapshot an AVD saves on exit and loads when started without `-snapshot`.
+const QUICKBOOT_SNAPSHOT: &str = "default_boot";
+
+/// The renderer's base with its file-backed snapshot: made the first time, from the base's config.
+fn ready_file_backed_base(
+    base: &str,
+    renderer_base: &str,
+    gpu: Gpu,
+    guest_mb: u32,
+    display: Option<&Display>,
+) -> Result<()> {
+    if has_file_backed_snapshot(renderer_base) {
+        return Ok(());
+    }
+    let started = Instant::now();
+    if !avd_exists(renderer_base)? {
+        copy_avd_config(base, renderer_base)?;
+    }
+    let port = free_emulator_port()?;
+    let serial = format!("emulator-{port}");
+    let mut arguments = gpu.emulator_arguments(true).to_vec();
+    arguments.push("-no-snapshot-load");
+    let mut emulator = start_emulator(renderer_base, port, guest_mb, &arguments, Some(gpu), display, true)?;
+    wait_android_boot(&serial, &mut emulator)?;
+    std::thread::sleep(SETTLE_BEFORE_SNAPSHOT);
+    capture(&adb_path()?, &["-s", &serial, "emu", "kill"]);
+    // The snapshot is written while the emulator exits, and its RAM file is the guest's whole RAM.
+    wait_for_exit(&mut emulator.process, Duration::from_secs(120));
+    wait_until_port_is_free(port);
+    if !has_file_backed_snapshot(renderer_base) {
+        fail!(format!("the emulator saved no file-backed snapshot of {renderer_base} on exit"), "snapshot_failed");
+    }
+    progress!(
+        "made the base {renderer_base} with a file-backed snapshot in {}s, once: the next boots on this renderer start from it",
+        seconds(started)
+    );
+    Ok(())
+}
+
+fn has_file_backed_snapshot(avd: &str) -> bool {
+    avd_folder(avd).is_some_and(|folder| folder.join("snapshots").join(QUICKBOOT_SNAPSHOT).join("ram.img").exists())
+}
+
+/// A new AVD with the base's config and nothing else: the emulator makes its disks from the system image on its first
+/// boot, so the base's own state is not copied.
+fn copy_avd_config(base: &str, copy: &str) -> Result<()> {
+    let (Some(from), Some(to)) = (avd_folder(base), avd_folder(copy)) else {
+        fail!("no AVD folder: neither ANDROID_AVD_HOME nor HOME is set", "sdk_missing");
+    };
+    let not_copied = |e: std::io::Error| failure(format!("could not make the AVD {copy}: {e}"), "command_failed", None);
+    let config = std::fs::read_to_string(from.join("config.ini")).map_err(not_copied)?;
+    let pointer = std::fs::read_to_string(from.with_extension("ini")).map_err(not_copied)?;
+    std::fs::create_dir_all(&to).map_err(not_copied)?;
+    std::fs::write(to.join("config.ini"), renamed_avd_config(&config, copy)).map_err(not_copied)?;
+    std::fs::write(to.with_extension("ini"), avd_pointer(&pointer, &to, copy)).map_err(not_copied)?;
+    Ok(())
+}
+
+fn renamed_avd_config(config: &str, name: &str) -> String {
+    config
+        .lines()
+        .map(|line| match line.split_once('=') {
+            Some((key @ ("avd.id" | "avd.name"), _)) => format!("{key}={name}"),
+            _ => line.to_string(),
+        })
+        .map(|line| line + "\n")
+        .collect()
+}
+
+/// The `<name>.ini` next to the AVD folders, which tells the emulator where an AVD's folder is.
+fn avd_pointer(base_pointer: &str, folder: &Path, name: &str) -> String {
+    base_pointer
+        .lines()
+        .map(|line| match line.split_once('=') {
+            Some(("path", _)) => format!("path={}", folder.display()),
+            Some(("path.rel", _)) => format!("path.rel=avd/{name}.avd"),
+            _ => line.to_string(),
+        })
+        .map(|line| line + "\n")
+        .collect()
+}
+
+fn wait_for_exit(process: &mut Child, patience: Duration) {
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline && matches!(process.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// The snapshot the emulator says it started from. None is a cold boot.
@@ -1644,6 +1810,34 @@ pub fn devices(args: &mut Args) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_backed_base_is_the_base_config_under_its_own_name() {
+        assert_eq!(Gpu::Vulkan.base_of("ddp_base"), "ddp_base_vulkan");
+        assert_eq!(Gpu::Host.base_of("ddp_base"), "ddp_base_host");
+        let config = "PlayStore.enabled=no\navd.id=ddp_base\navd.name=ddp_base\nhw.ramSize=2G\n";
+        assert_eq!(
+            renamed_avd_config(config, "ddp_base_vulkan"),
+            "PlayStore.enabled=no\navd.id=ddp_base_vulkan\navd.name=ddp_base_vulkan\nhw.ramSize=2G\n"
+        );
+        let pointer = "avd.ini.encoding=UTF-8\npath=/home/me/.android/avd/ddp_base.avd\npath.rel=avd/ddp_base.avd\ntarget=android-36\n";
+        assert_eq!(
+            avd_pointer(pointer, Path::new("/home/me/.android/avd/ddp_base_vulkan.avd"), "ddp_base_vulkan"),
+            "avd.ini.encoding=UTF-8\npath=/home/me/.android/avd/ddp_base_vulkan.avd\npath.rel=avd/ddp_base_vulkan.avd\ntarget=android-36\n"
+        );
+    }
+
+    #[test]
+    fn a_file_backed_up_names_the_base_it_booted() {
+        let device = json!({"platform": "android", "device": "emulator-5560", "boot": "default_boot",
+            "file_backed_base": "ddp_base_vulkan"});
+        assert_eq!(
+            up_answer(&device, 6.2, false),
+            "up android emulator-5560 in 6.2s (from the file-backed snapshot default_boot of ddp_base_vulkan)"
+        );
+        let answer: Value = serde_json::from_str(&up_answer(&device, 6.2, true)).unwrap();
+        assert_eq!(answer["file_backed_base"], "ddp_base_vulkan");
+    }
 
     #[test]
     fn a_default_android_up_starts_the_guest_at_1792_mb_with_lowram() {
