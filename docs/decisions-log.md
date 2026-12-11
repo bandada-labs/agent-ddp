@@ -189,3 +189,6 @@ The badges were broken on GitHub, and the README had too much text. The maintain
 
 ### 2026-11-27: iOS activate checked through the Mac runner
 The Mac runner had only a release job, so the branch could not be tried there. Options were a new job that builds the branch, the maintainer running it by hand, or a release first. The maintainer never does Mac steps by hand, so a `ddp-dev` job was added (yes on panel fa1a3d). The press request was read from AccessibilityPlatformTranslation itself, with a fake bridge delegate and no debugger: request type 7, action type 5. The live check passed 12 of 12.
+
+### 2026-12-11: the next release is 0.7.0, with a README section on memory
+The release after 0.6.4 changes defaults a user notices: Android guests at 1792 MB with `-lowram`, iOS and Android booted slim, `--base` refusing an unknown name, `up` refusing on a stalled host. Asked whether the memory work is worth a minor release, the maintainer: "si hazlo y quiero que prepares un readme nuevo super lindo explicando esa super bondad nueva". The unreleased 0.6.5 becomes 0.7.0, the beta goes to 0.7.0-beta.1, and the README gets a memory card (docs/assets/card-memory.svg) with the measured numbers. The tag still waits for the gate watch (mb-xfsht, to 2026-12-14) and the maintainer's push.

@@ -67,6 +67,14 @@ In Claude Code the skill also comes as a plugin. It only tells the agent when to
   <img alt="Without the library, on any build: tap, type, swipe, scroll, back, the accessibility tree with refs, walks with replay and iOS vs Android parity. The Debug library adds fill, border, corners, opacity and what covers what, frame by frame recording with sparklines, checks for covered text, jank, settling and accessibility, and the last 15 minutes kept in ddp history" src="https://raw.githubusercontent.com/bandada-labs/agent-ddp/main/docs/assets/matrix.svg" width="100%">
 </p>
 
+## Lighter devices
+
+<p align="center">
+  <img alt="Host memory per device, before and after 0.7.0: an iOS simulator from 2.5 GB to 0.6 GB (-76%), an Android emulator from 3.3 GB to 2.4-2.8 GB while a 591-test app suite ran and passed as before" src="https://raw.githubusercontent.com/bandada-labs/agent-ddp/main/docs/assets/card-memory.svg" width="100%">
+</p>
+
+From 0.7.0 `ddp up` boots every device slim: iOS keeps 173 background services off from the first boot (table from [simslim](https://github.com/MobAI-App/simslim), MIT), Android gets 1792 MB with `-lowram` and its built-in apps off. `--full` gives the stock device back, `--keep` keeps what your app needs.
+
 ## Quick start
 
 ```bash
