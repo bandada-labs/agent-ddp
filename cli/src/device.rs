@@ -1426,6 +1426,62 @@ fn known_test_times(app: &str) -> std::collections::HashMap<String, f64> {
         .unwrap_or_default()
 }
 
+/// Where ddp keeps one line per test run of an app, next to its test times: how long each device took and how much of
+/// the queue it ran, so a slower gate can be told apart from a slower device without its output.
+fn test_runs_file(app: &str) -> Option<std::path::PathBuf> {
+    test_times_file(app).map(|times| times.with_file_name(format!("{}.runs.jsonl", file_stem(&times))))
+}
+
+fn file_stem(path: &std::path::Path) -> String {
+    path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The lines a runs file keeps: when it grows past twice this, the oldest are dropped.
+const TEST_RUNS_KEPT: usize = 1000;
+
+fn test_run_line(seconds: f64, listing: Option<f64>, install: Option<f64>, runs: &[DeviceRun]) -> Value {
+    let devices: Vec<Value> = runs
+        .iter()
+        .map(|r| {
+            json!({"device": r.device, "seconds": r.seconds, "passed": r.run.passed, "failed": r.run.failed.len(),
+                "skipped": r.run.skipped, "flaky": r.run.flaky.len(), "from_tail": r.from_tail,
+                "restarts": r.restarts.len(), "runner_start": r.runner_start})
+        })
+        .collect();
+    let mut line = json!({"at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "ddp": env!("CARGO_PKG_VERSION"), "owner": crate::lease::owner(), "seconds": seconds,
+        "install": install, "listing": listing, "devices": devices});
+    if runs.len() > 1 {
+        let ends = runs.iter().map(|r| r.seconds);
+        let gap = ends.clone().fold(f64::MIN, f64::max) - ends.fold(f64::MAX, f64::min);
+        line["gap"] = json!(py::round_f(gap, 1));
+    }
+    line
+}
+
+/// Appends the run's line. Unsure is no failure: a run is never refused for its log.
+fn save_test_run(app: &str, line: &Value) {
+    let Some(file) = test_runs_file(app) else { return };
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let appended = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut runs| std::io::Write::write_all(&mut runs, format!("{}\n", py::dumps(line)).as_bytes()));
+    if appended.is_err() {
+        return;
+    }
+    let kept = std::fs::read_to_string(&file).unwrap_or_default();
+    let lines: Vec<&str> = kept.lines().collect();
+    if lines.len() > 2 * TEST_RUNS_KEPT {
+        let fresh = file.with_extension(format!("jsonl.{}", std::process::id()));
+        let newest = lines[lines.len() - TEST_RUNS_KEPT..].join("\n") + "\n";
+        if write_file(&fresh, newest).is_ok() {
+            let _ = std::fs::rename(&fresh, &file);
+        }
+    }
+}
+
 /// Adds this run's times to the known ones. Written to a new file and moved over the old one, so two runs at once
 /// never leave half a file. Unsure is no failure: without the file the next split is by count.
 fn save_test_times(app: &str, times: impl Iterator<Item = (String, f64)>) {
@@ -1714,6 +1770,7 @@ pub fn test(args: &mut Args) -> Result<i32> {
     };
     let seconds = py::round_f(started.elapsed().as_secs_f64(), 1);
     save_test_times(&app, runs.iter().flat_map(|r| r.times.iter().cloned()));
+    save_test_run(&app, &test_run_line(seconds, listing, install.map(|(seconds, _, _)| seconds), &runs));
     // A run with no test in it proves nothing, so it is no pass: a filter that matched none, or a device that went
     // away before the runner said a word.
     let tests_in = |r: &DeviceRun| r.run.passed + r.run.skipped + r.run.failed.len();

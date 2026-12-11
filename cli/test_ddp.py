@@ -1386,6 +1386,10 @@ with tempfile.TemporaryDirectory() as directory:
         and "-s shard-b shell am instrument -w -r -e testFile /data/local/tmp/ddp-tests.txt fake.test/" in asked, asked
     times_file = Path(shard_home, ".ddp", "test-times", "fake.json")
     assert set(json.loads(times_file.read_text())) == {"fake.A#one", "fake.A#two", "fake.B#three", "fake.B#four"}, times_file.read_text()
+    # Each run leaves one line next to the times: per device its seconds, counts and chunks from the queue, and the gap.
+    runs_line = json.loads(Path(shard_home, ".ddp", "test-times", "fake.runs.jsonl").read_text().splitlines()[-1])
+    assert [(d["device"], d["passed"], d["failed"], d["restarts"]) for d in runs_line["devices"]] == [("shard-a", 2, 0, 0), ("shard-b", 1, 1, 0)] \
+        and runs_line["gap"] >= 0 and runs_line["ddp"] and "from_tail" in runs_line["devices"][0] and runs_line["listing"] is not None, runs_line
     # With times known, the longest class goes first, to the first device.
     times_file.write_text(json.dumps({"fake.A#one": 1, "fake.A#two": 1, "fake.B#three": 100, "fake.B#four": 1}))
     shard_log.write_text("")
