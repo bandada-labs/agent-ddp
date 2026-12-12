@@ -49,10 +49,14 @@ pub struct Args {
     pub wait_network: bool,
     /// `up --file-backed`: boot from a snapshot whose RAM the emulator maps from a file, shared between emulators.
     pub file_backed: bool,
+    pub background: bool,
+    pub join: Option<String>,
     /// `up --port`: the emulator's console port, instead of the first free one from 5560.
     pub port: Option<u16>,
     /// `up --memory`: the Android guest's RAM in MB, instead of ddp's default.
     pub guest_memory: Option<u32>,
+    /// `up --image`: the API level ddp_base is made from, instead of the newest installed.
+    pub image: Option<u32>,
     pub name: Option<String>,
     pub on: Option<String>,
     pub action: Option<String>,
@@ -233,10 +237,14 @@ pub fn parser() -> Command {
         .subcommand(sub("disconnect", "forget the live session; on Android also stop ddp's runner, which holds UiAutomation")
             .arg(opt("device", "Android device whose runner to stop (default: the session's)")))
         .subcommand(sub("up", "a simulator or emulator of ddp's own, from a warm base; installs and starts the app, then connects")
-            .arg(opt("platform", "ios or android").value_parser(["ios", "android"]).required(true))
+            .arg(opt("platform", "ios or android").value_parser(["ios", "android"]).required_unless_present("join"))
             .arg(opt("install", "app build to install: a .app folder (iOS) or an .apk (Android)").id("path"))
+            .arg(flag("background", "Android: answer with the emulator's serial at once and boot it in a process of its own; ddp up --join <serial> waits for it"))
+            .arg(opt("join", "wait for an up started with --background and give its answer and exit code").conflicts_with("background"))
             .arg(opt("app", "bundle id / application id to start and connect to"))
             .arg(opt("base", "base simulator name or AVD to start from (ddp-base / ddp_base, made on first use)").id("name"))
+            .arg(opt("image", "Android: the API level of the system image ddp_base is made from on first use (default: the newest installed); a base already made on another level is refused")
+                .value_parser(clap::value_parser!(u32).range(21..)))
             .arg(opt("gpu", "Android: draw on the graphics card through OpenGL (host) or Vulkan (vulkan), or in software; default: the emulator's own choice").value_parser(["host", "vulkan", "software"]))
             .arg(flag("cold", "Android: boot without a snapshot (slower; for when a snapshot's state is in doubt)"))
             .arg(opt("hwui", "Android: what the apps in the guest draw with (the property debug.hwui.renderer), set after the boot").value_parser(["skiagl", "skiavk"]))
@@ -616,8 +624,11 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         keep: if command == "up" { string(m, "keep") } else { None },
         wait_network: command == "up" && boolean(m, "wait-network"),
         file_backed: command == "up" && boolean(m, "file-backed"),
+        background: command == "up" && boolean(m, "background"),
+        join: if command == "up" { string(m, "join") } else { None },
         port: number::<u16>(m, "port"),
         guest_memory: if command == "up" { number::<u32>(m, "memory") } else { None },
+        image: if command == "up" { number::<u32>(m, "image") } else { None },
         name: string(m, "name"),
         on: string(m, "on"),
         action: string(m, "action"),

@@ -1,0 +1,110 @@
+name: ddp up
+description: >
+  Boots an Android emulator of ddp's own in the background on a Linux runner, from a cached stock image, while the job
+  builds. Use it twice: `mode: start` early in the job, `mode: join` before the first step that needs the device.
+inputs:
+  mode:
+    description: "start: restore the cache, boot in the background and set DDP_DEVICE. join: wait for that boot, fail with its answer, save the cache on a miss."
+    default: start
+  api:
+    description: The Android API level of the google_apis system image.
+    default: "35"
+  ddp:
+    description: A ddp binary to use. Empty installs agent-ddp from npm at `ddp-version`.
+    default: ""
+  ddp-version:
+    description: The npm version of agent-ddp to install when `ddp` is empty.
+    default: latest
+  up-args:
+    description: More arguments for ddp up, such as --install app.apk --app com.example --wait-network.
+    default: ""
+  cache-key:
+    description: Added to the cache key, to start a fresh cache.
+    default: ""
+outputs:
+  device:
+    description: The emulator's serial (start), also in the environment as DDP_DEVICE.
+    value: ${{ steps.up.outputs.device }}
+runs:
+  using: composite
+  steps:
+    - name: Only Linux
+      if: runner.os != 'Linux'
+      shell: bash
+      run: |
+        echo "ddp up's action boots an Android emulator on a Linux runner; an iOS simulator's UDID is not known before its boot" >&2
+        exit 2
+
+    - name: ddp
+      if: inputs.mode == 'start'
+      shell: bash
+      env:
+        DDP_GIVEN: ${{ inputs.ddp }}
+        DDP_VERSION: ${{ inputs.ddp-version }}
+      run: |
+        if [ -n "$DDP_GIVEN" ]; then
+          echo "DDP_BIN=$DDP_GIVEN" >> "$GITHUB_ENV"
+        else
+          npm install -g "agent-ddp@$DDP_VERSION"
+          echo "DDP_BIN=$(command -v ddp)" >> "$GITHUB_ENV"
+        fi
+
+    # Hosted ubuntu runners have /dev/kvm, but its permissions keep the emulator out of it.
+    - name: KVM
+      if: inputs.mode == 'start'
+      shell: bash
+      run: |
+        if [ ! -w /dev/kvm ]; then
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+        fi
+
+    # ImageOS, ImageVersion and ANDROID_HOME are the machine's variables: a composite action's ${{ env }} does not
+    # see them, so a shell step reads them.
+    - name: Cache key
+      if: inputs.mode == 'start'
+      id: key
+      shell: bash
+      env:
+        API: ${{ inputs.api }}
+        EXTRA: ${{ inputs.cache-key }}
+      run: bash "$GITHUB_ACTION_PATH/key.sh"
+
+    - name: Restore the image
+      if: inputs.mode == 'start'
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.android/avd/ddp_base.avd
+          ~/.android/avd/ddp_base.ini
+          ${{ steps.key.outputs.sdk }}/system-images/android-${{ inputs.api }}
+        key: ${{ steps.key.outputs.key }}
+
+    - name: Boot in the background
+      if: inputs.mode == 'start'
+      id: up
+      shell: bash
+      env:
+        API: ${{ inputs.api }}
+        UP_ARGS: ${{ inputs.up-args }}
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        CACHE_KEY: ${{ steps.key.outputs.key }}
+      run: bash "$GITHUB_ACTION_PATH/start.sh"
+
+    - name: Join the boot
+      if: inputs.mode == 'join'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/join.sh"
+
+    # Saved after the boot: the first up makes ddp_base and its snapshot, and the emulator runs from a read-only
+    # clone of it, so the files are whole while it runs.
+    - name: Save the image
+      if: inputs.mode == 'join' && env.DDP_CACHE_HIT != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.android/avd/ddp_base.avd
+          ~/.android/avd/ddp_base.ini
+          ${{ env.DDP_SDK }}/system-images/android-${{ env.DDP_API }}
+        key: ${{ env.DDP_CACHE_KEY }}

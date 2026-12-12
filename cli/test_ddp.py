@@ -1487,6 +1487,29 @@ with tempfile.TemporaryDirectory() as directory:
                                       for line in refusals), refusals
     assert "port=5556 base=- code=port_kept port 5556 is kept" in refusals[0], refusals
     assert "port=- base=nosuchavd code=unknown_base no AVD named nosuchavd" in refusals[1], refusals
+    # --background answers with the serial at once; --join gives the up's own answer and code when it ends.
+    started = ddp_in(directory, "up", "--platform", "android", "--base", "nosuchavd", "--background", "--json", env=refusing)
+    assert started.returncode == 0 and json.loads(started.stdout) == {"platform": "android", "device": "emulator-5560", "background": True,
+                                                                       "join": "ddp up --join emulator-5560"}, started.stdout + started.stderr
+    joined = ddp_in(directory, "up", "--join", "emulator-5560", env=refusing)
+    assert joined.returncode == 1 and json.loads(joined.stdout)["code"] == "unknown_base", joined.stdout + joined.stderr
+    assert not (refuse_home / ".ddp" / "up-background" / "emulator-5560.json").exists()
+    assert "port=5560 base=nosuchavd code=unknown_base" in (refuse_home / ".ddp" / "up-refused.log").read_text()
+    never = ddp_in(directory, "up", "--join", "emulator-5562", env=refusing)
+    assert never.returncode == 1 and "no background up of emulator-5562" in never.stderr, never.stderr
+    ios_background = ddp_in(directory, "up", "--platform", "ios", "--background", env=up_home)
+    assert ios_background.returncode == 1 and "--background is for the Android emulator" in ios_background.stderr, ios_background.stderr
+    # --image: a base on another level is refused, and ddp_base is made only from an image of the level asked for.
+    real_avd = refuse_home / ".android" / "avd" / "Pixel_Real.avd"
+    real_avd.mkdir(parents=True)
+    (real_avd / "config.ini").write_text("image.sysdir.1=system-images/android-36/google_apis/x86_64/\n")
+    other_level = ddp_in(directory, "up", "--platform", "android", "--base", "Pixel_Real", "--image", "35", "--json", env=refusing)
+    assert other_level.returncode == 1 and json.loads(other_level.stdout)["code"] == "base_image", other_level.stdout + other_level.stderr
+    assert "Pixel_Real is on android-36, not android-35" in other_level.stdout and not marks.exists(), other_level.stdout
+    (refuse_sdk / "system-images" / "android-36" / "google_apis" / "x86_64").mkdir(parents=True)
+    no_level = ddp_in(directory, "up", "--platform", "android", "--image", "35", "--json", env=refusing)
+    assert no_level.returncode == 1 and json.loads(no_level.stdout)["code"] == "no_image", no_level.stdout + no_level.stderr
+    assert "system image of android-35 installed" in no_level.stdout and not marks.exists(), no_level.stdout
     ios_port = ddp_in(directory, "up", "--platform", "ios", "--port", "5554", env=up_home)
     assert ios_port.returncode == 1 and "--port is for the Android emulator" in ios_port.stderr, ios_port.stderr
     # --gpu is the Android emulator's: a simulator has no such choice.

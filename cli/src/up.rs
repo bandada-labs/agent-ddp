@@ -104,7 +104,13 @@ pub fn up(args: &mut Args) -> Result<i32> {
         args.port.map_or("-".to_string(), |port| port.to_string()),
         args.name.as_deref().unwrap_or("-")
     );
-    up_or_refuse(args).inspect_err(|refused| {
+    if let Some(device) = args.join.clone() {
+        return join(&device);
+    }
+    if args.background {
+        return up_in_background(args);
+    }
+    let answered = up_or_refuse(args).inspect_err(|refused| {
         let line = format!(
             "{} owner={} {asked} code={} {}\n",
             chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
@@ -117,7 +123,143 @@ pub fn up(args: &mut Args) -> Result<i32> {
             let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
             let _ = opened.and_then(|mut log| std::io::Write::write_all(&mut log, line.as_bytes()));
         }
-    })
+    });
+    // The up a --background started: its code goes beside its answer, for --join.
+    if let Some(marker) = std::env::var_os(BACKGROUND_MARKER).map(PathBuf::from) {
+        if let Some(mut started) = read_json(&marker) {
+            started["code"] = json!(if answered.is_ok() { 0 } else { 1 });
+            let _ = std::fs::write(&marker, py::dumps(&started));
+        }
+    }
+    answered
+}
+
+/// The environment variable that tells an up it was started by `up --background`, and where its marker is.
+const BACKGROUND_MARKER: &str = "DDP_UP_BACKGROUND";
+/// How long `--join` waits: longer than a first up that makes the base and then boots cold.
+const JOIN_WAIT: Duration = Duration::from_secs(20 * 60);
+/// A port a background up took and whose emulator adb may not list yet stays taken this long.
+const BACKGROUND_HOLD: Duration = Duration::from_secs(10 * 60);
+
+fn background_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".ddp").join("up-background"))
+}
+
+/// Ports a background up took less than `BACKGROUND_HOLD` ago and that have no answer yet.
+fn ports_starting() -> Vec<u16> {
+    let Some(dir) = background_dir() else { return Vec::new() };
+    let now = chrono::Utc::now().timestamp();
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| read_json(&entry.path()))
+        .filter(|marker| marker.get("code").is_none())
+        .filter(|marker| now - marker["started"].as_i64().unwrap_or(0) < BACKGROUND_HOLD.as_secs() as i64)
+        .filter_map(|marker| marker["port"].as_u64().map(|port| port as u16))
+        .collect()
+}
+
+/// `up --background`: the port is chosen here, the same `up` with `--port` runs in a process of its own, and the
+/// serial is the answer at once. The emulator boots while the caller builds; `--join` gives the up's own answer.
+fn up_in_background(args: &Args) -> Result<i32> {
+    if args.platform.as_deref() != Some("android") {
+        fail!(
+            "--background is for the Android emulator: its serial is known before the boot, a simulator's UDID is not",
+            "bad_option",
+            "ddp up --platform android --background"
+        );
+    }
+    let port = match args.port {
+        Some(port) => asked_port(port)?,
+        None => free_emulator_port()?,
+    };
+    let serial = format!("emulator-{port}");
+    let Some(dir) = background_dir() else {
+        fail!("no home folder for ~/.ddp/up-background", "sdk_missing", "set HOME");
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| failure(format!("{}: {e}", dir.display()), "io", None))?;
+    let (marker, out, err) =
+        (dir.join(format!("{serial}.json")), dir.join(format!("{serial}.out")), dir.join(format!("{serial}.err")));
+    let mut argv: Vec<String> = std::env::args().skip(1).filter(|arg| arg != "--background").collect();
+    if args.port.is_none() {
+        argv.extend(["--port".to_string(), port.to_string()]);
+    }
+    let created =
+        |path: &Path| std::fs::File::create(path).map_err(|e| failure(format!("{}: {e}", path.display()), "io", None));
+    write_file(&marker, py::dumps(&json!({"port": port, "started": chrono::Utc::now().timestamp()})))?;
+    let child = Command::new(std::env::current_exe().map_err(|e| failure(format!("ddp's own path: {e}"), "io", None))?)
+        .args(&argv)
+        .env(BACKGROUND_MARKER, &marker)
+        .stdin(Stdio::null())
+        .stdout(created(&out)?)
+        .stderr(created(&err)?)
+        .spawn()
+        .map_err(|e| failure(format!("could not start the background up: {e}"), "boot_failed", None))?;
+    let mut started = read_json(&marker).unwrap_or(json!({}));
+    started["pid"] = json!(child.id());
+    write_file(&marker, py::dumps(&started))?;
+    if ctx().json {
+        say!(
+            "{}",
+            py::dumps(
+                &json!({"platform": "android", "device": serial, "background": true, "join": format!("ddp up --join {serial}")})
+            )
+        );
+    } else {
+        say!("starting {serial} in the background; ddp up --join {serial} waits for it and gives its answer");
+    }
+    Ok(0)
+}
+
+/// `up --join <serial>`: waits for the background up's process to end, then prints what it printed, on the same
+/// streams, and ends with its exit code.
+fn join(device: &str) -> Result<i32> {
+    let Some(marker) = background_dir().map(|dir| dir.join(format!("{device}.json"))).filter(|m| m.exists()) else {
+        fail!(format!("no background up of {device}"), "not_found", "ddp devices");
+    };
+    let started = Instant::now();
+    let answered = loop {
+        let state = read_json(&marker).unwrap_or(json!({}));
+        let pid = state["pid"].as_u64().unwrap_or(0);
+        if let Some(code) = state["code"].as_i64().filter(|_| !process_runs(pid)) {
+            break code;
+        }
+        if started.elapsed() > JOIN_WAIT {
+            fail!(
+                format!("the background up of {device} has not answered in {} minutes", JOIN_WAIT.as_secs() / 60),
+                "boot_failed",
+                format!("ddp down {device}")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let out = marker.with_extension("out");
+    let err = marker.with_extension("err");
+    let printed = std::fs::read_to_string(&out).unwrap_or_default();
+    let warned = std::fs::read_to_string(&err).unwrap_or_default();
+    if !warned.is_empty() {
+        eprint!("{warned}");
+    }
+    if !printed.is_empty() {
+        say!("{}", printed.trim_end());
+    }
+    for file in [&marker, &out, &err] {
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(answered as i32)
+}
+
+/// Whether a process on this machine still runs. Without `kill` (Windows) the code alone says it ended: an up writes
+/// it as its very last step, so only its last line of output can be on its way.
+fn process_runs(pid: u64) -> bool {
+    pid != 0
+        && Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
 }
 
 fn up_or_refuse(args: &mut Args) -> Result<i32> {
@@ -172,6 +314,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
             wait_network: args.wait_network,
             memory: args.guest_memory.unwrap_or(ANDROID_GUEST_MB),
             file_backed: args.file_backed,
+            image: args.image,
         };
         up_android(&asked, args.port.map(asked_port).transpose()?)?
     };
@@ -751,12 +894,26 @@ struct Asked<'a> {
     memory: u32,
     /// Boot from the renderer's own base, whose snapshot RAM the emulator maps from a file.
     file_backed: bool,
+    /// The API level of the system image the base is made from, or has to be on.
+    image: Option<u32>,
 }
 
 /// Boots the emulator on a free port of ddp's range, or on the port given (an emulator of ddp's being started again).
 fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
-    let Asked { base: base_name, gpu, cold, min_free, hwui, clean, slim, keep, wait_network, memory, file_backed } =
-        *asked;
+    let Asked {
+        base: base_name,
+        gpu,
+        cold,
+        min_free,
+        hwui,
+        clean,
+        slim,
+        keep,
+        wait_network,
+        memory,
+        file_backed,
+        image,
+    } = *asked;
     // Before the memory guard and the boot: a mistyped --keep costs nothing.
     let wanted_off = match slim.then(|| android_slim::wanted_off(keep)) {
         Some(Err(unknown)) => fail!(
@@ -778,7 +935,16 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
                 "emulator -list-avds lists them; without --base ddp makes and uses its own"
             );
         }
-        make_android_base(base_name, memory)?;
+        make_android_base(base_name, memory, image)?;
+    } else if let Some(asked_level) = image {
+        // Silent when the config cannot be read: only a level ddp has read is refused.
+        if let Some(base_level) = avd_image_level(base_name).filter(|level| *level != asked_level) {
+            fail!(
+                format!("{base_name} is on android-{base_level}, not android-{asked_level}"),
+                "base_image",
+                format!("ddp up --platform android --base <an AVD on android-{asked_level}>, or without --image")
+            );
+        }
     }
     let on_the_card = gpu.filter(|gpu| gpu.on_the_card());
     let file_backed_base = match on_the_card.filter(|_| file_backed && !cold) {
@@ -977,6 +1143,8 @@ pub fn restart(id: &str) -> Result<()> {
         wait_network: old["wait_network"] == true,
         memory: old["memory"].as_u64().and_then(|memory| u32::try_from(memory).ok()).unwrap_or(ANDROID_GUEST_MB),
         file_backed: old["file_backed"] == true,
+        // The base was there for the first boot, and on the level asked for then.
+        image: None,
     };
     let mut fresh = up_android(&asked, Some(port))?;
     // The boot the phases name stays the one `ddp up` did: a restart's time is counted where it happens.
@@ -1080,7 +1248,9 @@ fn guest_memory_arguments(guest_mb: u32) -> [String; 3] {
 
 fn free_emulator_port() -> Result<u16> {
     let attached = capture(&adb_path()?, &["devices"]).stdout;
-    let free = ANDROID_PORTS.step_by(2).find(|port| port_is_free(&attached, *port));
+    // A background up's emulator may not be listed yet: its port is taken all the same.
+    let starting = ports_starting();
+    let free = ANDROID_PORTS.step_by(2).find(|port| port_is_free(&attached, *port) && !starting.contains(port));
     match free {
         Some(port) => Ok(port),
         None => fail!("no free emulator port between 5560 and 5680", "no_port", "ddp down --all"),
@@ -1214,9 +1384,20 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
     )
 }
 
-/// An AVD on the newest installed google_apis image for this Mac's CPU, cold-booted once and closed so the
-/// emulator saves its quickboot snapshot, which read-only runs then start from.
-fn make_android_base(name: &str, guest_mb: u32) -> Result<()> {
+/// The API level of the system image an AVD's config names (`image.sysdir.1=system-images/android-35/...`).
+fn avd_image_level(avd: &str) -> Option<u32> {
+    let config = std::fs::read_to_string(avd_folder(avd)?.join("config.ini")).ok()?;
+    image_level_of_config(&config)
+}
+
+fn image_level_of_config(config: &str) -> Option<u32> {
+    let sysdir = config.lines().find_map(|line| line.trim().strip_prefix("image.sysdir.1="))?;
+    sysdir.split('/').find_map(|part| part.strip_prefix("android-")?.parse().ok())
+}
+
+/// An AVD on the newest installed google_apis image for this machine's CPU, or on the level asked for, cold-booted
+/// once and closed so the emulator saves its quickboot snapshot, which read-only runs then start from.
+fn make_android_base(name: &str, guest_mb: u32, asked_level: Option<u32>) -> Result<()> {
     let sdk = std::env::var("ANDROID_HOME").or_else(|_| std::env::var("ANDROID_SDK_ROOT")).map_err(|_| {
         failure("ANDROID_HOME is not set", "sdk_missing", Some("export ANDROID_HOME=<Android SDK folder>"))
     })?;
@@ -1228,6 +1409,9 @@ fn make_android_base(name: &str, guest_mb: u32) -> Result<()> {
         .flatten()
         .filter_map(|api| {
             let level: u32 = api.file_name().to_string_lossy().strip_prefix("android-")?.parse().ok()?;
+            if asked_level.is_some_and(|asked| asked != level) {
+                return None;
+            }
             ["google_apis", "google_apis_playstore"]
                 .into_iter()
                 .find(|tag| api.path().join(tag).join(abi).exists())
@@ -1235,10 +1419,14 @@ fn make_android_base(name: &str, guest_mb: u32) -> Result<()> {
         })
         .max();
     let Some((level, tag)) = newest else {
+        let (which, install_level) = match asked_level {
+            Some(level) => (format!(" of android-{level}"), level),
+            None => (String::new(), 35),
+        };
         fail!(
-            format!("no google_apis {abi} system image installed"),
+            format!("no google_apis {abi} system image{which} installed"),
             "no_image",
-            format!("sdkmanager \"system-images;android-35;google_apis;{abi}\"")
+            format!("sdkmanager \"system-images;android-{install_level};google_apis;{abi}\"")
         );
     };
     let package = format!("system-images;android-{level};{tag};{abi}");
@@ -1811,6 +1999,14 @@ pub fn devices(args: &mut Args) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_level_comes_from_the_avd_config() {
+        let config = "hw.lcd.density=420\nimage.sysdir.1=system-images/android-36/google_apis/x86_64/\n";
+        assert_eq!(image_level_of_config(config), Some(36));
+        assert_eq!(image_level_of_config("image.sysdir.1=system-images/android-Baklava/google_apis/x86_64/"), None);
+        assert_eq!(image_level_of_config("hw.lcd.density=420"), None);
+    }
 
     #[test]
     fn a_file_backed_base_is_the_base_config_under_its_own_name() {
