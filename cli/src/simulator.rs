@@ -517,6 +517,7 @@ impl Simulator {
 
     /// One finger event at a point in the app's points.
     pub fn finger(&mut self, phase: u64, (x, y): (f64, f64)) -> Result<()> {
+        crate::video::finger(["down", "move", "up"][phase.min(2) as usize], (x, y));
         let (pixels, scale) = (self.pixels, self.scale);
         let connection = self.hid()?;
         let point = xpc_dictionary();

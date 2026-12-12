@@ -27,6 +27,7 @@ mod summary;
 mod swift_source;
 mod tools;
 mod up;
+mod video;
 mod walk;
 
 use args::Args;
@@ -93,6 +94,7 @@ fn handler(command: &str) -> fn(&mut Args) -> Result<i32> {
         "recompositions" => live::recompositions,
         "swipe" | "drag" | "double-tap" | "long-press" => hit::gesture,
         "pinch" => hit::pinch,
+        "video" => video::video,
         "crash" => crash::crash,
         "wait" => device::wait,
         "logs" => device::logs,

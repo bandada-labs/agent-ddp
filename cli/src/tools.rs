@@ -104,6 +104,7 @@ const MCP_PROFILES: [(&str, &[&str]); 3] = [
             "crash",
             "drag",
             "pinch",
+            "video",
             "double-tap",
             "long-press",
             "set",

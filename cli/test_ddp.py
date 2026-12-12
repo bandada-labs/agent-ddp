@@ -1108,6 +1108,10 @@ with tempfile.TemporaryDirectory() as directory:
                                           "through": [{"x": 50, "y": 0}, {"x": 110, "y": 60}]}),
                           # Save is 200x80: a spread starts 20% of its smaller side apart and ends twice that.
                           ("input.pinch", {"x": 110, "y": 60, "from": 16, "to": 32, "ms": 400})], app.runner
+    not_recording = ddp_in(directory, "video", "stop", env=host)
+    assert not_recording.returncode == 1 and "no video is recording" in not_recording.stderr and "next: ddp video start" in not_recording.stderr, not_recording.stderr
+    ios_video = ddp_in(directory, "video", "start", "--device", "11111111-2222-3333-4444-555555555555", env=host)
+    assert ios_video.returncode == 1 and "ddp video is not checked on an iOS simulator yet" in ios_video.stderr, ios_video.stderr
     no_scale = ddp_in(directory, "pinch", "Save", "--scale", "1", "--device", "runner-fake", env=host)
     assert no_scale.returncode == 1 and "pinch needs --scale between 0.1 and 10, not 1 (got 1)" in no_scale.stderr, no_scale.stderr
     listed = ddp_in(directory, "tree", "--device", "runner-fake", env=host)
