@@ -364,10 +364,10 @@ fun SampleScreen(initialAction: String = "none") {
                     })
             }
             item {
-                // A slider TalkBack moves a step at a time (`ddp activate volume --action increment`).
+                // A slider TalkBack moves a step at a time (`ddp activate Volume --action increment`).
                 var volume by remember { mutableStateOf(5f) }
                 Slider(
-                    volume, { volume = it; lastAction = "volume ${it.toInt()}" }, Modifier.testTag("volume").padding(horizontal = 16.dp),
+                    volume, { volume = it; lastAction = "volume ${it.toInt()}" }, Modifier.testTag("volume").semantics { contentDescription = "Volume" }.padding(horizontal = 16.dp),
                     valueRange = 0f..10f, steps = 9,
                 )
             }
