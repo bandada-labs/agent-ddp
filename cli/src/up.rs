@@ -401,6 +401,7 @@ fn up_answer(device: &Value, seconds: f64, json: bool) -> String {
         let mut answer = json!({"platform": device["platform"], "device": device["device"], "seconds": seconds});
         for key in [
             "boot",
+            "boot_retried",
             "file_backed_base",
             "renderer",
             "hwui",
@@ -966,8 +967,19 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     let mut snapshot = on_the_card.and_then(Gpu::snapshot).filter(|_| !cold && file_backed_base.is_none());
     if let (Some(gpu), Some(name)) = (on_the_card, snapshot) {
         if !has_snapshot(base_name, name) {
+            // Saving a snapshot takes a writable boot, which the emulator refuses while any emulator of the base runs,
+            // read-only ones included: not tried then, so the boot goes cold at once.
+            let made = if avd_runs(base_name) == Some(true) {
+                Err(failure(
+                    format!("another emulator of {base_name} is running, and only a boot with {base_name} to itself saves one; the next up with {base_name} free makes it"),
+                    "snapshot_failed",
+                    None,
+                ))
+            } else {
+                make_snapshot(base_name, gpu, name, memory, display.as_ref())
+            };
             // Without its snapshot the run still starts, cold as before.
-            if let Err(not_made) = make_snapshot(base_name, gpu, name, memory, display.as_ref()) {
+            if let Err(not_made) = made {
                 crate::warn!("ddp: no snapshot {name} of {base_name}, so a cold boot: {}", not_made.message);
                 snapshot = None;
             }
@@ -990,10 +1002,28 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         None if cold || on_the_card.is_some() => arguments.push("-no-snapshot"),
         None => {}
     }
-    let mut emulator =
-        start_emulator(boot_avd, port, memory, &arguments, gpu, display.as_ref(), file_backed_base.is_some())?;
+    let start =
+        || start_emulator(boot_avd, port, memory, &arguments, gpu, display.as_ref(), file_backed_base.is_some());
+    let mut emulator = start()?;
     let adb = adb_path()?;
-    wait_android_boot(&serial, &mut emulator)?;
+    let mut retried = false;
+    if let Err(died) = wait_android_boot(&serial, &mut emulator) {
+        // The emulator 37.3.10 crashed once in qemu (SIGSEGV) on a cold Vulkan boot beside another (mb-g0ub3); a crash
+        // is the emulator's, not the guest's, so one more try, said on stderr. An exit with a code is not retried.
+        if !ended_by_signal(&mut emulator) {
+            return Err(died);
+        }
+        let kept_log = emulator.log_file.with_extension("died.log");
+        let _ = std::fs::rename(&emulator.log_file, &kept_log);
+        crate::warn!(
+            "ddp: the emulator ended by a signal before {serial} booted, so it is started once more (its log: {})",
+            kept_log.display()
+        );
+        wait_until_port_is_free(port);
+        emulator = start()?;
+        wait_android_boot(&serial, &mut emulator)?;
+        retried = true;
+    }
     let said = std::fs::read_to_string(&emulator.log_file).unwrap_or_default();
     let loaded = loaded_snapshot(&said);
     let expected = snapshot.or(file_backed_base.as_ref().map(|_| QUICKBOOT_SNAPSHOT));
@@ -1019,6 +1049,9 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         "boot": loaded.unwrap_or_else(|| "cold".into())});
     if let Some(renderer_base) = &file_backed_base {
         device["file_backed_base"] = json!(renderer_base);
+    }
+    if retried {
+        device["boot_retried"] = json!(true);
     }
     if let Some(renderer) = renderer {
         device["renderer"] = json!(renderer);
@@ -1335,6 +1368,36 @@ fn last_words_of(text: &str) -> String {
 
 /// Waits until Android says it booted. An emulator that ended, or that did not boot in time, is not left behind:
 /// one that never reached adb cannot be told to stop through it, so its process is ended here.
+/// Whether the emulator process ended by a signal (a crash or a kill) rather than with an exit code.
+fn ended_by_signal(emulator: &mut Emulator) -> bool {
+    matches!(emulator.process.try_wait(), Ok(Some(status)) if status.code().is_none())
+}
+
+/// Whether an emulator of this AVD runs, read from the processes' command lines. None where there is no `ps` to ask.
+fn avd_runs(avd: &str) -> Option<bool> {
+    if cfg!(windows) {
+        return None;
+    }
+    let listed = capture("ps", &["-axo", "args="]);
+    (listed.code == 0).then(|| runs_avd(&listed.stdout, avd))
+}
+
+/// An emulator's command line names its AVD as `-avd <name>` (the launcher's and qemu's alike), after a program
+/// named `emulator` or `qemu-system-*` (a wrapper such as a shell may come first).
+fn runs_avd(command_lines: &str, avd: &str) -> bool {
+    let is_emulator = |word: &&str| {
+        let name = Path::new(word).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        name == "emulator" || name.starts_with("qemu-system")
+    };
+    command_lines.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .windows(2)
+            .position(|pair| pair[0] == "-avd" && pair[1] == avd)
+            .is_some_and(|at| words[..at].iter().any(is_emulator))
+    })
+}
+
 fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
     let adb = adb_path()?;
     let deadline = Instant::now() + BOOT_PATIENCE;
@@ -1999,6 +2062,19 @@ pub fn devices(args: &mut Args) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_emulator_of_the_base_is_found_by_its_avd_argument() {
+        let listed = "/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64-headless -avd pixel36 -port 5554 -read-only\n\
+                      /usr/bin/python3 tools/run.py -avd pixel36\n\
+                      /sdk/emulator/emulator -avd pixel36b -port 5558\n";
+        assert!(runs_avd(listed, "pixel36"));
+        assert!(runs_avd(listed, "pixel36b"));
+        assert!(!runs_avd(listed, "pixel3"));
+        assert!(!runs_avd("/usr/bin/python3 tools/run.py -avd ddp_base\n", "ddp_base"));
+        assert!(runs_avd("/bin/bash /sdk/emulator/emulator -avd ddp_base -port 5560\n", "ddp_base"));
+        assert!(!runs_avd("/usr/bin/tail -f emulator-tests/log -avd ddp_base\n", "ddp_base"));
+    }
 
     #[test]
     fn the_image_level_comes_from_the_avd_config() {

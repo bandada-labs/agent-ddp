@@ -4,9 +4,11 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 DDP = [os.environ.get("DDP_BIN") or str(Path(__file__).resolve().parent / "target" / "release" / "ddp")]
@@ -1510,6 +1512,78 @@ with tempfile.TemporaryDirectory() as directory:
     no_level = ddp_in(directory, "up", "--platform", "android", "--image", "35", "--json", env=refusing)
     assert no_level.returncode == 1 and json.loads(no_level.stdout)["code"] == "no_image", no_level.stdout + no_level.stderr
     assert "system image of android-35 installed" in no_level.stdout and not marks.exists(), no_level.stdout
+    # mb-g0ub3: an emulator that crashed (ended by a signal) before the boot is started once more, said on stderr;
+    # one that exited with a code is not. And no snapshot is made while an emulator of the base runs: the emulator
+    # refuses the writable boot that saves one. Fakes only: the emulator is a script, adb answers from a pid file.
+    crash = Path(directory, "crash")
+    crash_sdk = crash / "sdk"
+    for folder in ("emulator", "platform-tools", "home/.ddp", "run"):
+        (crash / folder if folder in ("home/.ddp", "run") else crash_sdk / folder).mkdir(parents=True, exist_ok=True)
+    fake_emulator = crash_sdk / "emulator" / "emulator"
+    fake_emulator.write_text(f"""#!/bin/bash
+if [ "$1" = "-list-avds" ]; then echo ddp_base; exit 0; fi
+echo "$*" >> {crash}/starts
+if [ -e {crash}/die-with ]; then how=$(cat {crash}/die-with); rm {crash}/die-with; sleep 1
+  if [ "$how" = signal ]; then kill -SEGV $$; else exit 3; fi
+fi
+echo $$ > {crash}/alive
+while true; do sleep 1; done
+""")
+    fake_emulator.chmod(0o755)
+    crash_adb = crash_sdk / "platform-tools" / "adb"
+    crash_adb.write_text(f"""#!/bin/bash
+alive() {{ [ -s {crash}/alive ] && kill -0 "$(cat {crash}/alive)" 2>/dev/null; }}
+case "$*" in
+  *"getprop sys.boot_completed"*) alive && echo 1 ;;
+  *"emu kill"*) alive && kill "$(cat {crash}/alive)" ;;
+  devices*) echo "List of devices attached" ;;
+esac
+exit 0
+""")
+    crash_adb.chmod(0o755)
+    crashing = {"HOME": str(crash / "home"), "ANDROID_HOME": str(crash_sdk), "ANDROID_SDK_ROOT": str(crash_sdk),
+                "PATH": f"{crash_adb.parent}:{os.environ['PATH']}"}
+    crash_run = str(crash / "run")
+
+    def stop_fake_emulator():
+        alive = crash / "alive"
+        if alive.exists() and alive.read_text().strip():
+            try:
+                os.kill(int(alive.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            alive.write_text("")
+
+    (crash / "die-with").write_text("signal")
+    retried = ddp_in(crash_run, "up", "--platform", "android", "--min-free", "0", "--full", "--json", env=crashing)
+    stop_fake_emulator()
+    assert retried.returncode == 0 and json.loads(retried.stdout).get("boot_retried") is True, retried.stdout + retried.stderr
+    assert "ended by a signal before emulator-5560 booted, so it is started once more" in retried.stderr, retried.stderr
+    assert (crash / "run" / ".ddp" / "emulator-5560.died.log").exists() and len((crash / "starts").read_text().splitlines()) == 2
+    ddp_in(crash_run, "down", "emulator-5560", env=crashing)
+    (crash / "starts").write_text("")
+    (crash / "die-with").write_text("exit")
+    exited = ddp_in(crash_run, "up", "--platform", "android", "--min-free", "0", "--full", "--json", env=crashing)
+    assert exited.returncode == 1 and json.loads(exited.stdout)["code"] == "emulator_died", exited.stdout + exited.stderr
+    assert "exit 3" in exited.stdout and "started once more" not in exited.stderr, exited.stdout + exited.stderr
+    assert len((crash / "starts").read_text().splitlines()) == 1
+    # Another emulator of ddp_base runs (read-only, as a gate's first one): --gpu vulkan has no snapshot to load,
+    # and ddp boots cold at once instead of a writable boot the emulator would turn down.
+    other = subprocess.Popen([str(fake_emulator), "-avd", "ddp_base", "-port", "5554", "-read-only"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        (crash / "starts").write_text("")
+        time.sleep(0.5)
+        (crash / "alive").write_text("")
+        cold = ddp_in(crash_run, "up", "--platform", "android", "--gpu", "vulkan", "--min-free", "0", "--full", "--json", env=crashing)
+        stop_fake_emulator()
+    finally:
+        other.terminate()
+        other.wait()
+    assert cold.returncode == 0 and json.loads(cold.stdout)["boot"] == "cold", cold.stdout + cold.stderr
+    assert "another emulator of ddp_base is running, and only a boot with ddp_base to itself saves one" in cold.stderr, cold.stderr
+    started = (crash / "starts").read_text().splitlines()
+    assert started and not any("-no-snapshot-load" in line for line in started), started
     ios_port = ddp_in(directory, "up", "--platform", "ios", "--port", "5554", env=up_home)
     assert ios_port.returncode == 1 and "--port is for the Android emulator" in ios_port.stderr, ios_port.stderr
     # --gpu is the Android emulator's: a simulator has no such choice.
