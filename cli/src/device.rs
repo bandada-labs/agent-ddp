@@ -1508,7 +1508,7 @@ fn split_with_tail(
     known: &std::collections::HashMap<String, f64>,
     devices: usize,
 ) -> (Vec<Vec<String>>, TailQueue) {
-    let mut weighed = weigh_classes(tests, known);
+    let mut weighed = split_oversized_classes(weigh_classes(tests, known), known, devices);
     let kept_back = weighed.iter().map(|(seconds, _)| seconds).sum::<f64>() * TAIL_SHARE;
     let mut tail = std::collections::VecDeque::new();
     let mut tail_seconds = 0.0;
@@ -1543,6 +1543,34 @@ fn weigh_classes(tests: &[String], known: &std::collections::HashMap<String, f64
 }
 
 /// Weighed classes dealt out, each onto the device with the least time so far.
+/// A class longer than one device's share goes by test instead: whole, it leaves that device running alone at the end
+/// however the rest is dealt (the minified smoke run: one class was 70% of it, and the devices ended 50 s apart). Its
+/// setup then runs once on each device that gets some of it. A test with no time counts as the class's mean. A class
+/// with one test longer than the share stays whole.
+fn split_oversized_classes(
+    weighed: Vec<(f64, Vec<String>)>,
+    known: &std::collections::HashMap<String, f64>,
+    devices: usize,
+) -> Vec<(f64, Vec<String>)> {
+    let share = weighed.iter().map(|(seconds, _)| seconds).sum::<f64>() / devices as f64;
+    let mut split: Vec<(f64, Vec<String>)> = weighed
+        .into_iter()
+        .flat_map(|(seconds, class)| {
+            let mean = seconds / class.len() as f64;
+            let timed: Vec<(f64, String)> =
+                class.iter().map(|test| (known.get(test).copied().unwrap_or(mean), test.clone())).collect();
+            // A test that is longer than the share by itself is the floor either way: splitting gains nothing.
+            let longest = timed.iter().map(|(seconds, _)| *seconds).fold(0.0, f64::max);
+            if devices < 2 || seconds <= share || longest > share {
+                return vec![(seconds, class)];
+            }
+            timed.into_iter().map(|(seconds, test)| (seconds, vec![test])).collect()
+        })
+        .collect();
+    split.sort_by(|a, b| b.0.total_cmp(&a.0));
+    split
+}
+
 fn deal(weighed: Vec<(f64, Vec<String>)>, devices: usize) -> Vec<Vec<String>> {
     let mut parts: Vec<(f64, Vec<String>)> = vec![(0.0, Vec::new()); devices];
     for (seconds, class) in weighed {
@@ -3149,6 +3177,40 @@ mod tests {
         let seconds = |tests: &[String]| tests.iter().map(|test| known[test]).sum::<f64>();
         assert!(seconds(&kept_back) <= 765.0 * TAIL_SHARE && seconds(&kept_back) > 60.0);
         assert!(!kept_back.contains(&"a.Big#one".to_string()) && !kept_back.contains(&"a.Mid#one".to_string()));
+    }
+
+    #[test]
+    fn a_class_longer_than_a_devices_share_is_split_by_test() {
+        // The minified smoke run: one class of 160 tests is 254 s of 362 s, 30 small classes the rest.
+        let mut known: std::collections::HashMap<String, f64> =
+            (0..160).map(|n| (format!("a.Golden#t{n}"), 254.0 / 160.0)).collect();
+        known.extend((0..30).map(|n| (format!("a.Small{n}#one"), 108.0 / 30.0)));
+        let tests: Vec<String> = known.keys().cloned().collect();
+        let (parts, tail) = split_with_tail(&tests, &known, 2);
+        let kept_back: Vec<String> =
+            std::iter::from_fn(|| Some(tail.take()).filter(|chunk| !chunk.is_empty())).flatten().collect();
+        let seconds = |tests: &[String]| tests.iter().map(|test| known[test]).sum::<f64>();
+        // Before the tail the two shares are within one test of each other, and every test is there once.
+        assert!((seconds(&parts[0]) - seconds(&parts[1])).abs() < 2.0, "{} {}", seconds(&parts[0]), seconds(&parts[1]));
+        let mut all: Vec<&String> = parts.iter().flatten().chain(&kept_back).collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), tests.len());
+        // A class under the share stays whole.
+        let whole = split_oversized_classes(
+            vec![(100.0, vec!["a.B#one".into(), "a.B#two".into()]), (100.0, vec!["a.C#one".into()])],
+            &std::collections::HashMap::new(),
+            2,
+        );
+        assert_eq!(whole.len(), 2);
+        // One test longer than the share by itself: splitting the class would not balance anything.
+        let known = std::collections::HashMap::from([("a.B#long".to_string(), 100.0), ("a.B#short".into(), 1.0)]);
+        let one_long = split_oversized_classes(
+            vec![(101.0, vec!["a.B#long".into(), "a.B#short".into()]), (2.0, vec!["a.C#one".into()])],
+            &known,
+            2,
+        );
+        assert_eq!(one_long.len(), 2);
     }
 
     #[test]
