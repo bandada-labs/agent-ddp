@@ -24,7 +24,7 @@ const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.apk"));
 /// `am instrument` to the socket open took 2 s on a warm emulator, 21 s on one booted a minute before.
 const START_PATIENCE: Duration = Duration::from_secs(40);
 /// The runner's `VERSION` (Runner.kt) this ddp speaks.
-pub const RUNNER_VERSION: u64 = 10;
+pub const RUNNER_VERSION: u64 = 11;
 const POLL: Duration = Duration::from_millis(100);
 
 /// What every runner answer ends with: the runner did it, nothing was checked.
@@ -335,12 +335,18 @@ impl Screen {
                 params["ms"] = json!(ms);
                 self.android("input.longPress", params)
             }
-            Action::Drag { from, to, ms, hold, still } => {
+            Action::Drag { from, through, to, ms, hold, still } => {
                 let mut params = json!({"from": point(*from), "to": point(*to), "ms": ms, "hold": hold});
                 if *still > 0 {
                     params["still"] = json!(still);
                 }
+                if !through.is_empty() {
+                    params["through"] = json!(through.iter().map(|at| point(*at)).collect::<Vec<_>>());
+                }
                 self.android("input.drag", params)
+            }
+            Action::Pinch { center, from, to, ms } => {
+                self.android("input.pinch", json!({"x": center.0, "y": center.1, "from": from, "to": to, "ms": ms}))
             }
             Action::Type { text, clear } => {
                 if *clear {
@@ -404,14 +410,18 @@ fn ios_act(simulator: &mut Simulator, action: &Action) -> Result<()> {
             pause(Duration::from_millis(*ms as u64));
             simulator.finger(END, *at)?;
         }
-        Action::Drag { from, to, ms, hold, still } => {
+        Action::Drag { from, through, to, ms, hold, still } => {
             simulator.finger(START, *from)?;
             pause(Duration::from_millis(*hold));
-            let steps = (*ms / FRAME.as_millis() as f64).round().max(1.0) as u32;
-            for step in 1..=steps {
-                pause(FRAME);
-                let share = step as f64 / steps as f64;
-                simulator.finger(MOVE, (from.0 + (to.0 - from.0) * share, from.1 + (to.1 - from.1) * share))?;
+            let path: Vec<_> = [*from].into_iter().chain(through.iter().copied()).chain([*to]).collect();
+            for (start, end, leg_ms) in crate::hit::legs(&path, *ms) {
+                let steps = (leg_ms / FRAME.as_millis() as f64).round().max(1.0) as u32;
+                for step in 1..=steps {
+                    pause(FRAME);
+                    let share = step as f64 / steps as f64;
+                    simulator
+                        .finger(MOVE, (start.0 + (end.0 - start.0) * share, start.1 + (end.1 - start.1) * share))?;
+                }
             }
             for _ in 0..*still / FRAME.as_millis() as u64 {
                 pause(FRAME);
@@ -419,6 +429,11 @@ fn ios_act(simulator: &mut Simulator, action: &Action) -> Result<()> {
             }
             simulator.finger(END, *to)?;
         }
+        Action::Pinch { .. } => fail!(
+            "ddp has no two-finger touch on the iOS simulator yet",
+            "not_supported",
+            "test the pinch on an Android emulator: ddp pinch <place> --scale 2 --device <emulator>"
+        ),
         Action::Type { text, clear } => {
             if *clear {
                 // Select all, then delete: the keys a person with a keyboard presses.
@@ -492,12 +507,21 @@ enum Action {
     DoubleTap((f64, f64)),
     LongPress((f64, f64), f64),
     /// `still`: ms held at the end before letting go, so a scroll view sees no speed and does not fling.
+    /// `through`: the points between from and to, in order; the time is spread over the legs by their length.
     Drag {
         from: (f64, f64),
+        through: Vec<(f64, f64)>,
         to: (f64, f64),
         ms: f64,
         hold: u64,
         still: u64,
+    },
+    /// Two fingers on a line across `center`, `from` apart at the start and `to` apart at the end.
+    Pinch {
+        center: (f64, f64),
+        from: f64,
+        to: f64,
+        ms: f64,
     },
     Type {
         text: String,
@@ -1175,8 +1199,12 @@ pub fn gesture(args: &Args) -> Result<i32> {
         "long-press" => duration(args, 800.0)?,
         _ => 0.0,
     };
+    let through_texts = crate::hit::through_places(args)?;
     let verb = match &to_text {
-        Some(to) => format!("{gesture} {from_text} -> {to}"),
+        Some(to) => {
+            let via: String = through_texts.iter().map(|text| format!(" -> {text}")).collect();
+            format!("{gesture} {from_text}{via} -> {to}")
+        }
         None => format!("{gesture} {from_text}"),
     };
     let given = match &gesture[..] {
@@ -1187,15 +1215,56 @@ pub fn gesture(args: &Args) -> Result<i32> {
         let from = place(elements, &from_text, args.id_from_ref, device)?;
         let from = if args.force { from } else { screen.reach(elements, from, device)? };
         let to = to_text.as_deref().map(|to| place(elements, to, to_from_ref, device)).transpose()?;
+        let through =
+            through_texts.iter().map(|text| place(elements, text, false, device)).collect::<Result<Vec<_>>>()?;
+        let through_points: Vec<_> = through.iter().map(|place| place.at).collect();
         let action = match (&gesture[..], &to) {
             ("tap", _) => Action::Tap(from.at),
             ("double-tap", _) => Action::DoubleTap(from.at),
             ("long-press", _) => Action::LongPress(from.at, ms),
-            ("swipe", Some(to)) => Action::Drag { from: from.at, to: to.at, ms, hold: 0, still: 0 },
-            (_, Some(to)) => Action::Drag { from: from.at, to: to.at, ms, hold: crate::hit::DRAG_HOLD_MS, still: 0 },
+            ("swipe", Some(to)) => {
+                Action::Drag { from: from.at, through: through_points, to: to.at, ms, hold: 0, still: 0 }
+            }
+            (_, Some(to)) => Action::Drag {
+                from: from.at,
+                through: through_points,
+                to: to.at,
+                ms,
+                hold: crate::hit::DRAG_HOLD_MS,
+                still: 0,
+            },
             _ => unreachable!("swipe and drag have a place to go"),
         };
-        Ok((action, [Some(from), to].into_iter().flatten().collect()))
+        // After from and to, so a replay reads the first two as before and the rest as --through.
+        Ok((action, [Some(from), to].into_iter().flatten().chain(through).collect()))
+    })
+}
+
+/// `pinch <place> --scale N` without the library: two fingers on a line across the place, from apart to `N` times
+/// that (over 1 spreads, zooms in; under 1 pinches). The gap comes from the element's smaller side, or for `x,y` from
+/// the largest element under the point.
+pub fn pinch(args: &Args) -> Result<i32> {
+    let text = args.id.clone().unwrap_or_default();
+    let scale = crate::hit::pinch_scale(args.scale.as_deref())?;
+    let ms = duration(args, 400.0)?;
+    let given = json!({"scale": scale, "ms_given": args.duration.as_deref().map(crate::state::parse_ms).transpose()?});
+    perform(args, &format!("pinch {text} x{scale}"), given, |elements, device, screen| {
+        let target = place(elements, &text, args.id_from_ref, device)?;
+        let target = if args.force { target } else { screen.reach(elements, target, device)? };
+        let around = match crate::hit::point(&text) {
+            Some(at) => elements.iter().filter(|e| inside(at, e)).max_by(|a, b| area(a).total_cmp(&area(b))),
+            None => target.seen.as_ref(),
+        };
+        let Some(around) = around else {
+            fail!(
+                format!("nothing on screen at {text} to pinch across"),
+                "not_found",
+                format!("ddp tree --device {device}")
+            );
+        };
+        let [_, _, width, height] = crate::model::rect(&around["frame"]);
+        let (from, to) = crate::hit::pinch_gaps(width.min(height), scale);
+        Ok((Action::Pinch { center: target.at, from, to, ms }, vec![target]))
     })
 }
 
@@ -1269,7 +1338,10 @@ pub fn back(args: &Args) -> Result<i32> {
     perform(args, "back (edge swipe)", json!({}), |elements, _, screen| {
         let [_, y, w, h] = screen.area(elements)?;
         let from = (1.0, y + h / 2.0);
-        Ok((Action::Drag { from, to: (w * 0.7, from.1), ms: 250.0, hold: 0, still: 0 }, Vec::new()))
+        Ok((
+            Action::Drag { from, through: Vec::new(), to: (w * 0.7, from.1), ms: 250.0, hold: 0, still: 0 },
+            Vec::new(),
+        ))
     })
 }
 
@@ -1300,7 +1372,7 @@ pub fn scroll_way(direction: &str, [x, y, w, h]: [f64; 4]) -> ((f64, f64), (f64,
 
 fn stroke(direction: &str, area: [f64; 4]) -> Action {
     let (from, to) = scroll_way(direction, area);
-    Action::Drag { from, to, ms: SCROLL_MS, hold: 0, still: SCROLL_STILL_MS }
+    Action::Drag { from, through: Vec::new(), to, ms: SCROLL_MS, hold: 0, still: SCROLL_STILL_MS }
 }
 
 /// `scroll up|down|left|right [--in <element>] [--to <text>]` without the library. `--to` scrolls until an element

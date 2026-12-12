@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The commands that are steps.
-const ACTIONS: [&str; 8] = ["tap", "double-tap", "long-press", "swipe", "drag", "type", "press", "scroll"];
+const ACTIONS: [&str; 9] = ["tap", "double-tap", "long-press", "swipe", "drag", "pinch", "type", "press", "scroll"];
 /// How long a replay waits for a target or an expected element to show: the step before may still be moving, or
 /// waiting on the network.
 const FIND_WAIT: Duration = Duration::from_millis(5000);
@@ -614,6 +614,16 @@ fn replay(args: &Args) -> Result<i32> {
                 }
             }
             "press" => argv.push(py::str(&step["key"])),
+            "pinch" => {
+                argv.extend(points.iter().take(1).cloned());
+                argv.extend(["--scale".into(), py::str(&step["scale"])]);
+            }
+            "swipe" | "drag" => {
+                argv.extend(points.iter().take(2).cloned());
+                for point in points.iter().skip(2) {
+                    argv.extend(["--through".into(), point.clone()]);
+                }
+            }
             _ => argv.extend(points.iter().cloned()),
         }
         if let Some(ms) = step["ms_given"].as_f64() {

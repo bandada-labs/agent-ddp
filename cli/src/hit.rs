@@ -581,6 +581,49 @@ pub const DRAG_HOLD_MS: u64 = 500;
 /// The pause between the two taps of a double tap, under both platforms' double-tap timeout (300 ms).
 pub const DOUBLE_TAP_GAP_MS: u64 = 100;
 
+/// A leg of a finger's path: where it starts, where it ends, its ms.
+pub type Leg = ((f64, f64), (f64, f64), f64);
+
+/// The legs of a finger's path through `points`, each with its share of `ms` by its length, so the finger keeps one
+/// speed through every leg. A path with no length shares the time evenly.
+pub fn legs(points: &[(f64, f64)], ms: f64) -> Vec<Leg> {
+    let pairs: Vec<_> = points.windows(2).map(|pair| (pair[0], pair[1])).collect();
+    let length = |(a, b): &((f64, f64), (f64, f64))| (b.0 - a.0).hypot(b.1 - a.1);
+    let total: f64 = pairs.iter().map(length).sum();
+    pairs
+        .iter()
+        .map(|pair| {
+            let share = if total > 0.0 { length(pair) / total } else { 1.0 / pairs.len() as f64 };
+            (pair.0, pair.1, ms * share)
+        })
+        .collect()
+}
+
+/// The gap between a pinch's two fingers at its start and at its end, across a box whose smaller side is `side`: a
+/// spread (`scale` over 1) starts close and ends at most 90% of the side apart; a pinch starts 80% apart.
+pub fn pinch_gaps(side: f64, scale: f64) -> (f64, f64) {
+    let start = if scale >= 1.0 { (side * 0.2).min(side * 0.9 / scale) } else { side * 0.8 };
+    (start, start * scale)
+}
+
+/// `--scale` for `pinch`: how far the fingers end apart against how they started, 0.1 to 10 and not 1.
+pub fn pinch_scale(text: Option<&str>) -> Result<f64> {
+    let scale = text.and_then(|text| text.trim_end_matches('x').parse::<f64>().ok());
+    match scale {
+        Some(scale) if (0.1..=10.0).contains(&scale) && scale != 1.0 => Ok(scale),
+        _ => fail!(
+            format!("pinch needs --scale between 0.1 and 10, not 1 (got {})", text.unwrap_or("none")),
+            "bad_value",
+            "ddp pinch map --scale 2 (spread, zoom in) or --scale 0.5 (pinch, zoom out)"
+        ),
+    }
+}
+
+/// `--through` places, refs resolved; only `swipe` and `drag` take them.
+pub fn through_places(args: &Args) -> Result<Vec<String>> {
+    args.through.iter().map(|text| crate::queries::resolve_ref(text)).collect()
+}
+
 /// `swipe`, `drag`, `double-tap`, `long-press`: one finger on `input.touch`, the real finger the libraries give, then
 /// what changed. A place is an element (its center) or `x,y` in the frames' unit (pt on iOS, px on Android).
 pub fn gesture(args: &mut Args) -> Result<i32> {
@@ -606,6 +649,8 @@ pub fn gesture(args: &mut Args) -> Result<i32> {
         _ => 800.0,
     };
     let ms = args.duration.as_deref().map(crate::state::parse_ms).transpose()?.unwrap_or(default_ms);
+    let through_texts = through_places(args)?;
+    let through = through_texts.iter().map(|text| place(frame, text)).collect::<Result<Vec<_>>>()?;
     let started = Instant::now();
     let mut control = open(&session)?;
     // A press on an element waits, like tap, until the app's hit test says a touch reaches it, and goes where it does.
@@ -645,10 +690,13 @@ pub fn gesture(args: &mut Args) -> Result<i32> {
             if gesture == "drag" {
                 pause(DRAG_HOLD_MS as f64);
             }
-            for step in 1..=GESTURE_STEPS {
-                pause(ms / GESTURE_STEPS as f64);
-                let share = step as f64 / GESTURE_STEPS as f64;
-                finger("move", (from.0 + (to.0 - from.0) * share, from.1 + (to.1 - from.1) * share))?;
+            let path: Vec<_> = [from].into_iter().chain(through.iter().copied()).chain([to]).collect();
+            for (start, end, leg_ms) in legs(&path, ms) {
+                for step in 1..=GESTURE_STEPS {
+                    pause(leg_ms / GESTURE_STEPS as f64);
+                    let share = step as f64 / GESTURE_STEPS as f64;
+                    finger("move", (start.0 + (end.0 - start.0) * share, start.1 + (end.1 - start.1) * share))?;
+                }
             }
             finger("up", to)?;
         }
@@ -663,6 +711,10 @@ pub fn gesture(args: &mut Args) -> Result<i32> {
     if let (Some(text), Some(to)) = (&to_text, to) {
         places.push((text.clone(), to, place_seen(frame, text, to)));
     }
+    // After from and to, so a replay reads the first two as before and the rest as --through.
+    for (text, at) in through_texts.iter().zip(&through) {
+        places.push((text.clone(), *at, place_seen(frame, text, *at)));
+    }
     let given = if gesture == "double-tap" {
         json!({"appeared": appeared(&session, &settled, &after, &busy)?})
     } else {
@@ -670,11 +722,30 @@ pub fn gesture(args: &mut Args) -> Result<i32> {
     };
     note(&py::str(&session["platform"]), places, &new, given);
     let places = match to {
-        Some(to) => format!("({:.0}, {:.0}) -> ({:.0}, {:.0})", from.0, from.1, to.0, to.1),
+        Some(to) => {
+            let via: String = through.iter().map(|at| format!(" -> ({:.0}, {:.0})", at.0, at.1)).collect();
+            format!("({:.0}, {:.0}){via} -> ({:.0}, {:.0})", from.0, from.1, to.0, to.1)
+        }
         None => format!("({:.0}, {:.0})", from.0, from.1),
     };
     say!("{gesture} {from_text} {places}; {outcome}");
     Ok(0)
+}
+
+/// `pinch`: two fingers, so far only through ddp's Android runner; the libraries' `input.touch` moves one finger.
+pub fn pinch(args: &mut Args) -> Result<i32> {
+    if crate::runner::device_mode(args) {
+        return crate::runner::pinch(args);
+    }
+    let session = require_session()?;
+    let next = match py::str(&session["platform"]).as_str() {
+        "android" => format!(
+            "ddp pinch {} --scale <n> --device <emulator> (ddp's runner, two fingers)",
+            args.id.clone().unwrap_or_default()
+        ),
+        _ => "test the pinch on an Android emulator: ddp pinch <place> --scale 2 --device <emulator>".to_string(),
+    };
+    fail!("the library touches with one finger: pinch needs two", "not_supported", next)
 }
 
 /// `scroll up|down|left|right [--in <element>] [--to <text>]` with the library: the same slow finger as without it,
@@ -838,4 +909,37 @@ fn place(frame: &Frame, text: &str) -> Result<(f64, f64)> {
 pub fn point(text: &str) -> Option<(f64, f64)> {
     let (x, y) = text.split_once(',')?;
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{legs, pinch_gaps, pinch_scale};
+
+    #[test]
+    fn a_path_shares_its_time_by_leg_length() {
+        let legs = legs(&[(0.0, 0.0), (300.0, 0.0), (300.0, 100.0)], 800.0);
+        assert_eq!(legs, vec![((0.0, 0.0), (300.0, 0.0), 600.0), ((300.0, 0.0), (300.0, 100.0), 200.0)]);
+    }
+
+    #[test]
+    fn a_spread_ends_inside_the_box_and_a_pinch_starts_wide() {
+        assert_eq!(pinch_gaps(500.0, 2.0), (100.0, 200.0));
+        assert_eq!(pinch_gaps(500.0, 6.0), (75.0, 450.0));
+        assert_eq!(pinch_gaps(500.0, 0.5), (400.0, 200.0));
+    }
+
+    #[test]
+    fn pinch_takes_a_scale_from_a_tenth_to_ten_and_not_one() {
+        assert_eq!(pinch_scale(Some("2")).unwrap(), 2.0);
+        assert_eq!(pinch_scale(Some("0.5x")).unwrap(), 0.5);
+        for bad in [Some("1"), Some("0"), Some("20"), Some("big"), None] {
+            assert_eq!(pinch_scale(bad).unwrap_err().code, "bad_value");
+        }
+    }
+
+    #[test]
+    fn a_path_with_no_length_shares_its_time_evenly() {
+        let legs = legs(&[(5.0, 5.0), (5.0, 5.0), (5.0, 5.0)], 600.0);
+        assert_eq!(legs.iter().map(|leg| leg.2).collect::<Vec<_>>(), vec![300.0, 300.0]);
+    }
 }

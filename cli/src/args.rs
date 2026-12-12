@@ -115,6 +115,8 @@ pub struct Args {
     pub max: Option<String>,
     pub max_band: Option<String>,
     pub env: Vec<String>,
+    pub through: Vec<String>,
+    pub scale: Option<String>,
     pub launch_args: Vec<String>,
     pub set_value: Option<String>,
     pub since_launch: bool,
@@ -312,12 +314,22 @@ pub fn parser() -> Command {
             .arg(positional("id", "from: an element (its center) or x,y").required(true))
             .arg(positional("value", "to: an element or x,y").required(true))
             .arg(opt("for", "how long the move takes (default 300ms)").id("duration"))
+            .arg(Arg::new("through").long("through").num_args(1).action(ArgAction::Append).value_name("PLACE")
+                .help("a place the finger passes on its way, in order (repeat for more legs); --for is spread by length"))
             .arg(opt("device", "without the library: an iOS simulator or Android device (x,y in points on iOS, pixels on Android)")))
         .subcommand(sub("drag", "live: hold, then move slowly to another place and let go, then what changed")
             .arg(positional("id", "from: an element (its center) or x,y").required(true))
             .arg(positional("value", "to: an element or x,y").required(true))
             .arg(opt("for", "how long the move takes after a 500ms hold (default 600ms)").id("duration"))
+            .arg(Arg::new("through").long("through").num_args(1).action(ArgAction::Append).value_name("PLACE")
+                .help("a place the finger passes on its way, in order (repeat for more legs); --for is spread by length"))
             .arg(opt("device", "without the library: an iOS simulator or Android device (x,y in points on iOS, pixels on Android)")))
+        .subcommand(sub("pinch", "live: two fingers apart or together across a place (zoom a map, a photo), then what changed")
+            .arg(positional("id", "an element (its center) or x,y").required(true))
+            .arg(opt("scale", "how far apart the fingers end against how they start: 2 spreads (zoom in), 0.5 pinches").required(true))
+            .arg(opt("for", "how long the move takes (default 400ms)").id("duration"))
+            .arg(flag("force", "touch the center without the checks"))
+            .arg(opt("device", "without the library: an Android device (iOS: not yet)")))
         .subcommand(sub("double-tap", "live: two quick taps, then what changed")
             .arg(positional("id", "an element (its center) or x,y").required(true))
             .arg(flag("force", "touch the center without waiting for the hit test to reach the element"))
@@ -618,6 +630,8 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
         max: string(m, "max"),
         max_band: string(m, "max-band"),
         env: strings(m, "env"),
+        through: strings(m, "through"),
+        scale: if command == "pinch" { string(m, "scale") } else { None },
         launch_args: strings(m, "arg"),
         set_value: string(m, "set"),
         against: string(m, "against").map(PathBuf::from),

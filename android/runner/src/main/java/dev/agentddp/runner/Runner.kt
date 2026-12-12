@@ -150,7 +150,12 @@ class Runner : Instrumentation() {
         "input.drag" -> {
             val (fromX, fromY) = point(params.optJSONObject("from") ?: throw RunnerError.missing("from"))
             val (toX, toY) = point(params.optJSONObject("to") ?: throw RunnerError.missing("to"))
-            drag(fromX, fromY, toX, toY, params.optLong("ms", 300), params.optLong("hold", 0), params.optLong("still", 0))
+            val through = params.optJSONArray("through")?.let { points -> (0 until points.length()).map { point(points.getJSONObject(it)) } }.orEmpty()
+            drag(listOf(fromX to fromY) + through + listOf(toX to toY), params.optLong("ms", 300), params.optLong("hold", 0), params.optLong("still", 0))
+            JSONObject()
+        }
+        "input.pinch" -> point(params).let { (x, y) ->
+            pinch(x, y, params.getDouble("from").toFloat(), params.getDouble("to").toFloat(), params.optLong("ms", 400))
             JSONObject()
         }
         "input.type" -> {
@@ -231,17 +236,26 @@ class Runner : Instrumentation() {
         touch(MotionEvent.ACTION_UP, x, y, down)
     }
 
-    private fun drag(fromX: Float, fromY: Float, toX: Float, toY: Float, ms: Long, hold: Long, still: Long) {
+    /** One finger along [path]: down on the first point, through each leg with its share of [ms] by length, up on the last. */
+    private fun drag(path: List<Pair<Float, Float>>, ms: Long, hold: Long, still: Long) {
+        val (fromX, fromY) = path.first()
+        val (toX, toY) = path.last()
         val down = SystemClock.uptimeMillis()
         touch(MotionEvent.ACTION_DOWN, fromX, fromY, down)
         // Held still first, the app sees a long press that picks the item up.
         SystemClock.sleep(hold)
-        // One move per display frame, so scroll and fling see the speed of a real finger.
-        val steps = (ms / FRAME_MS).coerceAtLeast(1)
-        for (step in 1..steps) {
-            val fraction = step.toFloat() / steps
-            SystemClock.sleep(FRAME_MS)
-            touch(MotionEvent.ACTION_MOVE, fromX + (toX - fromX) * fraction, fromY + (toY - fromY) * fraction, down)
+        val legs = path.zipWithNext()
+        val lengths = legs.map { (a, b) -> Math.hypot((b.first - a.first).toDouble(), (b.second - a.second).toDouble()) }
+        val total = lengths.sum()
+        legs.forEachIndexed { index, (start, end) ->
+            val legMs = if (total > 0) ms * lengths[index] / total else ms.toDouble() / legs.size
+            // One move per display frame, so scroll and fling see the speed of a real finger.
+            val steps = (legMs / FRAME_MS).toLong().coerceAtLeast(1)
+            for (step in 1..steps) {
+                val fraction = step.toFloat() / steps
+                SystemClock.sleep(FRAME_MS)
+                touch(MotionEvent.ACTION_MOVE, start.first + (end.first - start.first) * fraction, start.second + (end.second - start.second) * fraction, down)
+            }
         }
         // Held still before letting go: the velocity the view reads is zero, and a scroll does not fling.
         repeat((still / FRAME_MS).toInt()) {
@@ -249,6 +263,41 @@ class Runner : Instrumentation() {
             touch(MotionEvent.ACTION_MOVE, toX, toY, down)
         }
         touch(MotionEvent.ACTION_UP, toX, toY, down)
+    }
+
+    /**
+     * Two fingers on a horizontal line across [x], [y]: down [from] apart, one move per frame to [to] apart, then up,
+     * as two real fingers reach ScaleGestureDetector and Compose's transform gestures.
+     */
+    private fun pinch(x: Float, y: Float, from: Float, to: Float, ms: Long) {
+        val down = SystemClock.uptimeMillis()
+        val fingers = { gap: Float -> listOf(x - gap / 2 to y, x + gap / 2 to y) }
+        fingers(from).let { start ->
+            touches(MotionEvent.ACTION_DOWN, start.take(1), down)
+            touches(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), start, down)
+        }
+        val steps = (ms / FRAME_MS).coerceAtLeast(1)
+        for (step in 1..steps) {
+            SystemClock.sleep(FRAME_MS)
+            touches(MotionEvent.ACTION_MOVE, fingers(from + (to - from) * step / steps), down)
+        }
+        fingers(to).let { end ->
+            touches(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), end, down)
+            touches(MotionEvent.ACTION_UP, end.take(1), down)
+        }
+    }
+
+    /** One event for every finger in [points], finger ids 0, 1 in order. */
+    private fun touches(action: Int, points: List<Pair<Float, Float>>, downTime: Long) {
+        val properties = Array(points.size) { index -> MotionEvent.PointerProperties().apply { id = index; toolType = MotionEvent.TOOL_TYPE_FINGER } }
+        val coords = Array(points.size) { index ->
+            MotionEvent.PointerCoords().apply { x = points[index].first; y = points[index].second; pressure = 1f; size = 1f }
+        }
+        val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, points.size, properties, coords, 0, 0, 1f, 1f, 0, 0,
+            InputDevice.SOURCE_TOUCHSCREEN, 0)
+        val waitForDispatch = action != MotionEvent.ACTION_MOVE
+        if (!automation.injectInputEvent(event, waitForDispatch)) throw RunnerError("the system refused the touch", -32000)
+        event.recycle()
     }
 
     private fun touch(action: Int, x: Float, y: Float, downTime: Long) {
@@ -451,7 +500,7 @@ class Runner : Instrumentation() {
         /** Requests in flight while the tree is read: more than a level of a screen holds rarely helps. */
         const val FETCH_THREADS = 8
         /** Raised when what the runner answers changes; the CLI replaces a runner with another number. */
-        const val VERSION = 10
+        const val VERSION = 11
         const val FOCUS_WAIT_MS = 1000L
         const val IDLE_MS = 5 * 60_000L
         const val IDLE_CHECK_MS = 10_000L

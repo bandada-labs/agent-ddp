@@ -98,7 +98,8 @@ Every result has `ms`, the time spent on the device.
 | `input.ready` | | nothing: fails as every `input.*` method does while the screen is off or locked (version 8) |
 | `input.tap`, `input.doubleTap` | a place | |
 | `input.longPress` | a place, `ms` (600) | |
-| `input.drag` | `from`, `to` places, `ms` (300), `hold` (0), `still` (0: ms held at the end before letting go, so nothing flings) | |
+| `input.drag` | `from`, `to` places, `ms` (300), `hold` (0), `still` (0: ms held at the end before letting go, so nothing flings), `through` (places passed on the way, in order; `ms` is spread over the legs by their length) | |
+| `input.pinch` | a place, `from` and `to` (the gap between two fingers in pixels at the start and at the end), `ms` (400) | Two fingers on a horizontal line across the place, finger ids 0 and 1 |
 | `input.type` | `text` | key presses; text the keyboard map has no keys for is set into the focused field at its cursor (`ACTION_SET_TEXT`) |
 | `input.clear` | | empties the focused field: Ctrl+A, then Delete (fails when nothing has input focus) |
 | `input.key` | `key`: `Enter`, `Tab`, `Backspace`, `Back`, `Escape`, `Up`, `Down`, `Left`, `Right`; `Home`, `Recents`, `Notifications` as global actions | |

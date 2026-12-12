@@ -92,6 +92,7 @@ fn handler(command: &str) -> fn(&mut Args) -> Result<i32> {
         "source" => live::source,
         "recompositions" => live::recompositions,
         "swipe" | "drag" | "double-tap" | "long-press" => hit::gesture,
+        "pinch" => hit::pinch,
         "crash" => crash::crash,
         "wait" => device::wait,
         "logs" => device::logs,

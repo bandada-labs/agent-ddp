@@ -27,5 +27,6 @@
         <activity android:name=".DrawActivity" android:exported="true" />
         <!-- For ddp toggle: every kind of on and off the library reads. -->
         <activity android:name=".TogglesActivity" android:exported="true" />
+        <activity android:name=".GesturesActivity" android:exported="true" />
     </application>
 </manifest>

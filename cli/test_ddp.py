@@ -560,7 +560,7 @@ class FakeApp:
                 elif method == "input.ready" and self.locked:
                     send({"id": message["id"], "error": {"code": -32000, "message": "the screen is locked: unlock the device"}})
                     continue
-                elif method in ("input.tap", "input.doubleTap", "input.longPress", "input.drag", "input.clear"):
+                elif method in ("input.tap", "input.doubleTap", "input.longPress", "input.drag", "input.pinch", "input.clear"):
                     # The Android runner, for an app without the library: a tap on Save shows "Saved", on Wi-Fi turns
                     # it on; a scroll shows what is below the fold.
                     self.runner.append((method, params))
@@ -1096,11 +1096,20 @@ with tempfile.TemporaryDirectory() as directory:
     ddp_in(directory, "swipe", "Save", "0,0", "--for", "200ms", "--device", "runner-fake", env=host)
     ddp_in(directory, "drag", "save", "5,5", "--device", "runner-fake", env=host)
     ddp_in(directory, "long-press", "save", "--device", "runner-fake", env=host)
+    ddp_in(directory, "drag", "0,0", "100,0", "--through", "50,0", "--through", "Save", "--device", "runner-fake", env=host)
+    pinched = ddp_in(directory, "pinch", "Save", "--scale", "2", "--device", "runner-fake", env=host)
+    assert pinched.returncode == 0 and pinched.stdout.startswith("pinch Save x2 on runner-fake in "), pinched.stdout + pinched.stderr
     # Places resolve on the Mac, from the accessibility tree: the runner always gets points.
     assert app.runner == [("input.doubleTap", {"x": 10, "y": 10}),
                           ("input.drag", {"from": {"x": 110, "y": 60}, "to": {"x": 0, "y": 0}, "ms": 200, "hold": 0}),
                           ("input.drag", {"from": {"x": 110, "y": 60}, "to": {"x": 5, "y": 5}, "ms": 600, "hold": 500}),
-                          ("input.longPress", {"x": 110, "y": 60, "ms": 800})], app.runner
+                          ("input.longPress", {"x": 110, "y": 60, "ms": 800}),
+                          ("input.drag", {"from": {"x": 0, "y": 0}, "to": {"x": 100, "y": 0}, "ms": 600, "hold": 500,
+                                          "through": [{"x": 50, "y": 0}, {"x": 110, "y": 60}]}),
+                          # Save is 200x80: a spread starts 20% of its smaller side apart and ends twice that.
+                          ("input.pinch", {"x": 110, "y": 60, "from": 16, "to": 32, "ms": 400})], app.runner
+    no_scale = ddp_in(directory, "pinch", "Save", "--scale", "1", "--device", "runner-fake", env=host)
+    assert no_scale.returncode == 1 and "pinch needs --scale between 0.1 and 10, not 1 (got 1)" in no_scale.stderr, no_scale.stderr
     listed = ddp_in(directory, "tree", "--device", "runner-fake", env=host)
     assert re.fullmatch(r'@e\d+ Button "Save" #save \[10,20 200x80\] tap\n@e\d+ TextView "Off" \[0,0 50x10\] disabled\n2 elements on runner-fake; no checks \(no SDK\)\n', listed.stdout), listed.stdout + listed.stderr
     # An action says what changed, with the ref to act on next, once the screen settles.
@@ -1163,6 +1172,17 @@ with tempfile.TemporaryDirectory() as directory:
         and '<testcase name=\'step 02 expect "Saved"\'><skipped message="not run: an earlier step failed"/></testcase>' in replay_xml, replay_xml
     app.hide_save = False
     assert "save-the-form pass 2 steps android: Save the form" in ddp_in(directory, "walk", "list").stdout
+    # A drag with --through and a pinch replay with their places found again and their own options.
+    app.saved = False
+    assert ddp_in(directory, "walk", "start", "Gestures", "--device", "runner-fake", env=host).returncode == 0
+    ddp_in(directory, "drag", "0,0", "100,0", "--through", "Save", "--device", "runner-fake", env=host)
+    ddp_in(directory, "pinch", "Save", "--scale", "0.5", "--for", "300ms", "--device", "runner-fake", env=host)
+    assert ddp_in(directory, "walk", "end", "pass", env=host).returncode == 0
+    app.saved, app.runner = False, []
+    gestures = ddp_in(directory, "walk", "replay", "gestures", "--device", "runner-fake", env=host)
+    assert gestures.returncode == 0, gestures.stdout + gestures.stderr
+    assert app.runner == [("input.drag", {"from": {"x": 0, "y": 0}, "to": {"x": 100, "y": 0}, "ms": 600, "hold": 500, "through": [{"x": 110, "y": 60}]}),
+                          ("input.pinch", {"x": 110, "y": 60, "from": 64, "to": 32, "ms": 300})], app.runner
     # Two elements with one label are two names and two refs: the second ref touches the second element.
     app.rows, app.runner = True, []
     rows = ddp_in(directory, "tree", "--device", "runner-fake", env=host).stdout
