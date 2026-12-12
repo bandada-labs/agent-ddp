@@ -203,8 +203,12 @@ class Runner : Instrumentation() {
             val node = firstNode(root(), wanted)
                 ?: automation.windows.firstNotNullOfOrNull { window -> window.root?.let { firstNode(it, wanted) } }
                 ?: throw RunnerError("the element is no longer at $frame", -32000)
-            val clickable = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList
-            JSONObject().put("action", clickable).put("done", clickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            // Without `action` the click, as before; else a standard name or the label of one of the app's own actions.
+            val asked = params.optString("action").ifEmpty { "activate" }
+            val named = actionsByName(node)
+            val action = named[asked] ?: named.entries.singleOrNull { it.key.equals(asked, ignoreCase = true) }?.value
+            JSONObject().put("action", action != null).put("actions", JSONArray(named.keys.toList()))
+                .put("done", action != null && node.performAction(action.id))
         }
         "screen.find" -> {
             val label = params.optString("label").ifEmpty { throw RunnerError.missing("label") }
@@ -477,6 +481,33 @@ class Runner : Instrumentation() {
         (0 until node.childCount).forEach { index -> node.getChild(index)?.let { collect(it, elements, aboveChildren) } }
     }
 
+    /**
+     * The actions a screen reader offers on [node], by the names ddp gives them: the standard ones it knows, and the
+     * app's own (a Compose `customActions`, a View's `addAccessibilityAction`) by their label. A slider's scroll
+     * actions are its increment and decrement, as TalkBack's volume keys use them.
+     */
+    private fun actionsByName(node: AccessibilityNodeInfo): Map<String, AccessibilityNodeInfo.AccessibilityAction> {
+        val ranged = node.rangeInfo != null
+        val standard = mapOf(
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK.id to "activate",
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK.id to "long-press",
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS.id to "dismiss",
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND.id to "expand",
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_COLLAPSE.id to "collapse",
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id to if (ranged) "increment" else "scroll-forward",
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id to if (ranged) "decrement" else "scroll-back",
+        )
+        val named = LinkedHashMap<String, AccessibilityNodeInfo.AccessibilityAction>()
+        for (action in node.actionList) {
+            val name = standard[action.id]
+                // An app's own action has an id the system did not define, and the label the screen reader reads.
+                ?: action.label?.toString()?.takeIf { it.isNotBlank() && action.id > SYSTEM_ACTION_IDS }
+                ?: continue
+            named.putIfAbsent(name, action)
+        }
+        return named
+    }
+
     // A field is named by its hint (an empty field shows it as its text) and holds what was typed as its value.
     private fun label(node: AccessibilityNodeInfo): String? =
         (if (node.isEditable) node.hintText ?: node.contentDescription else node.text ?: node.contentDescription)
@@ -495,12 +526,15 @@ class Runner : Instrumentation() {
 
     private companion object {
         const val SOCKET_NAME = "agentddp.runner.control"
+        /** The system's standard action ids are bits up to 0x01000000 or small numbers from android.R.id; an app's own
+         *  action gets a resource id (0x7f......) from its own package. */
+        const val SYSTEM_ACTION_IDS = 0x01ffffff
         const val FRAME_MS = 16L
         const val ROOT_WAIT_MS = 2000L
         /** Requests in flight while the tree is read: more than a level of a screen holds rarely helps. */
         const val FETCH_THREADS = 8
         /** Raised when what the runner answers changes; the CLI replaces a runner with another number. */
-        const val VERSION = 11
+        const val VERSION = 12
         const val FOCUS_WAIT_MS = 1000L
         const val IDLE_MS = 5 * 60_000L
         const val IDLE_CHECK_MS = 10_000L

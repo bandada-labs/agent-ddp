@@ -317,6 +317,7 @@ pub fn parser() -> Command {
             .arg(choices("value", &["on", "off"]).required(true)))
         .subcommand(sub("activate", "live: press an element through its accessibility action, as a screen reader does (no touch)")
             .arg(positional("id", "element id, label or @ref").required(true))
+            .arg(opt("action", "Android: another of its accessibility actions: long-press, increment, decrement, dismiss, expand, collapse, scroll-forward, scroll-back, or the label of one of the app's own (default: its click)"))
             .arg(opt("device", "an iOS simulator or Android device; with the library the session's")))
         .subcommand(sub("swipe", "live: a quick finger move from one place to another, then what changed")
             .arg(positional("id", "from: an element (its center) or x,y").required(true))

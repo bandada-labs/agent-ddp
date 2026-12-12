@@ -44,7 +44,9 @@ import android.content.Context
 import android.widget.FrameLayout
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -350,6 +352,24 @@ fun SampleScreen(initialAction: String = "none") {
                 // Reachable only through accessibility: a screen reader can activate it, and nothing in it takes a touch.
                 Text("Only a11y", Modifier.testTag("trapAccessibilityOnly").padding(horizontal = 16.dp, vertical = 8.dp)
                     .semantics { onClick("Activate") { lastAction = "accessibility"; true } })
+            }
+            item {
+                // Actions only a screen reader offers: the app's own two, by label (`ddp activate --action Rename`).
+                Text("Row with actions", Modifier.testTag("actionsRow").padding(horizontal = 16.dp, vertical = 8.dp)
+                    .semantics {
+                        customActions = listOf(
+                            CustomAccessibilityAction("Rename") { lastAction = "rename"; true },
+                            CustomAccessibilityAction("Delete") { lastAction = "delete"; true },
+                        )
+                    })
+            }
+            item {
+                // A slider TalkBack moves a step at a time (`ddp activate volume --action increment`).
+                var volume by remember { mutableStateOf(5f) }
+                Slider(
+                    volume, { volume = it; lastAction = "volume ${it.toInt()}" }, Modifier.testTag("volume").padding(horizontal = 16.dp),
+                    valueRange = 0f..10f, steps = 9,
+                )
             }
             item { Text("Last action: $lastAction", Modifier.padding(16.dp)) }
             item {

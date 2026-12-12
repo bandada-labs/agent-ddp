@@ -24,7 +24,7 @@ const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.apk"));
 /// `am instrument` to the socket open took 2 s on a warm emulator, 21 s on one booted a minute before.
 const START_PATIENCE: Duration = Duration::from_secs(40);
 /// The runner's `VERSION` (Runner.kt) this ddp speaks.
-pub const RUNNER_VERSION: u64 = 11;
+pub const RUNNER_VERSION: u64 = 12;
 const POLL: Duration = Duration::from_millis(100);
 
 /// What every runner answer ends with: the runner did it, nothing was checked.
@@ -358,7 +358,7 @@ impl Screen {
                 self.android("input.type", json!({"text": text}))
             }
             Action::Key(key) => self.android("input.key", json!({"key": key})),
-            Action::Activate(element) => {
+            Action::Activate { element, action } => {
                 let Screen::Android(control) = self else { unreachable!("iOS returned above") };
                 let mut params = json!({"frame": element["frame"]});
                 for field in ["label", "id"] {
@@ -366,8 +366,27 @@ impl Screen {
                         params[field] = json!(text);
                     }
                 }
+                if let Some(action) = action {
+                    params["action"] = json!(action);
+                }
                 let answer = control.call("input.activate", params)?;
                 let name = format!("'{}'", display(element));
+                if let Some(asked) = action.as_deref().filter(|_| answer["action"] != true) {
+                    let has: Vec<&str> =
+                        answer["actions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let (listed, next) = match has.first() {
+                        None => ("no action at all".to_string(), "ddp tree".to_string()),
+                        Some(first) => (
+                            format!("it has {}", has.join(", ")),
+                            format!("ddp activate '{}' --action '{first}'", element_key(element)),
+                        ),
+                    };
+                    fail!(
+                        format!("{name} has no accessibility action '{asked}': {listed}; nothing was pressed"),
+                        "no_action",
+                        next
+                    );
+                }
                 if answer["action"] != true {
                     // A disabled element has no click action either, and a tap on it would be refused too.
                     let next = match element["enabled"] == false {
@@ -381,7 +400,11 @@ impl Screen {
                     );
                 }
                 if answer["done"] != true {
-                    fail!(format!("{name} refused its click action: nothing was pressed"), "refused", "ddp tree");
+                    let which = action
+                        .as_deref()
+                        .map(|asked| format!("its action '{asked}'"))
+                        .unwrap_or("its click action".into());
+                    fail!(format!("{name} refused {which}: nothing was pressed"), "refused", "ddp tree");
                 }
                 Ok(())
             }
@@ -464,7 +487,7 @@ fn ios_act(simulator: &mut Simulator, action: &Action) -> Result<()> {
             press_key(simulator, usage)?;
         }
         // No touch, so nothing for the HID service to deliver.
-        Action::Activate(element) => return ios_press(simulator, element),
+        Action::Activate { element, .. } => return ios_press(simulator, element),
     }
     simulator.delivered()
 }
@@ -528,9 +551,12 @@ enum Action {
         clear: bool,
     },
     Key(String),
-    /// The element's click action through the accessibility service: the element as listed, which the runner finds
-    /// again by its frame, label and id.
-    Activate(Value),
+    /// One of the element's accessibility actions through the accessibility service (its click when `action` is none):
+    /// the element as listed, which the runner finds again by its frame, label and id.
+    Activate {
+        element: Value,
+        action: Option<String>,
+    },
 }
 
 /// A place as the agent gave it, where it is now, and the element seen there: a walk keeps what was seen, so a
@@ -1278,20 +1304,33 @@ pub fn activate(args: &Args) -> Result<i32> {
     if crate::hit::point(&text).is_some() {
         fail!("activate presses an element, not a point", "bad_value", format!("ddp tree --device {device}"));
     }
+    // `activate` alone is the click, as it always was: no name sent, so an older runner answers the same.
+    let asked_action = args.action.clone().filter(|action| action != "activate");
+    if asked_action.is_some() && crate::device::target(args)?.0 == "ios" {
+        fail!(
+            "--action is not checked on an iOS simulator yet: only the default press is",
+            "not_supported",
+            format!("ddp activate '{text}'")
+        );
+    }
     // With the library an id is often a Compose testTag, which the accessibility tree lacks unless the app sets
     // testTagsAsResourceId: the element is found in the library's tree and looked for by its label.
-    let verb = format!("activate {text}");
+    let verb = match &asked_action {
+        Some(action) => format!("activate {text} ({action})"),
+        None => format!("activate {text}"),
+    };
     let (text, from_ref) = match device_mode(args) {
         true => (text, args.id_from_ref),
         false => (label_in_library(&text)?, false),
     };
-    perform(args, &verb, json!({}), |elements, device, screen| {
+    let given = asked_action.as_ref().map(|action| json!({"action": action})).unwrap_or(json!({}));
+    perform(args, &verb, given, |elements, device, screen| {
         let place = place(elements, &text, from_ref, device)?;
         // On iOS `reach` asks where a touch lands; a press is no touch, and refusing a covered element would refuse
         // the very elements activate is for.
         let place = if matches!(screen, Screen::Ios(_)) { place } else { screen.reach(elements, place, device)? };
         let element = place.seen.clone().expect("a named place has its element");
-        Ok((Action::Activate(element), vec![place]))
+        Ok((Action::Activate { element, action: asked_action.clone() }, vec![place]))
     })
 }
 

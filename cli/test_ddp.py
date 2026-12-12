@@ -584,9 +584,11 @@ class FakeApp:
                 elif method == "input.activate":
                     # The click action of the element the runner finds at that frame: Save has one, Off has none.
                     self.runner.append((method, params))
-                    has_action = params.get("label") == "Save"
+                    # Save also has an app's own action, Rename, and a long press.
+                    actions = ["activate", "long-press", "Rename"] if params.get("label") == "Save" else []
+                    has_action = params.get("action", "activate") in actions
                     self.saved = self.saved or has_action
-                    result = {"action": has_action, "done": has_action}
+                    result = {"action": has_action, "done": has_action, "actions": actions}
                 elif method == "screen.elements":
                     shown = [{"type": "TextView", "label": "Off", "frame": [0, 0, 50, 10], "enabled": False}]
                     if self.late_id and self.saved:
@@ -1134,6 +1136,19 @@ with tempfile.TemporaryDirectory() as directory:
         "next: ddp tree: it is disabled, wait until the app enables it" in no_action.stderr, no_action.stderr
     at_point = ddp_in(directory, "activate", "10,10", "--device", "runner-fake", env=host)
     assert at_point.returncode == 1 and "activate presses an element, not a point" in at_point.stderr, at_point.stderr
+    # --action: another of the element's accessibility actions, by its standard name or the app's own label.
+    app.saved, sent = False, len(app.runner)
+    renamed = ddp_in(directory, "activate", "Save", "--action", "Rename", "--device", "runner-fake", env=host)
+    assert renamed.returncode == 0 and renamed.stdout.startswith("activate Save (Rename) on runner-fake") and \
+        app.runner[sent:] == [("input.activate", {"frame": [10, 20, 200, 80], "label": "Save", "id": "save", "action": "Rename"})], renamed.stdout + renamed.stderr + str(app.runner)
+    missing_action = ddp_in(directory, "activate", "Save", "--action", "Delete", "--device", "runner-fake", env=host)
+    assert missing_action.returncode == 1 and \
+        "'Save' has no accessibility action 'Delete': it has activate, long-press, Rename; nothing was pressed" in missing_action.stderr and \
+        "next: ddp activate 'save' --action 'activate'" in missing_action.stderr, missing_action.stderr
+    # --action activate is the click, sent without a name as before.
+    sent = len(app.runner)
+    ddp_in(directory, "activate", "Save", "--action", "activate", "--device", "runner-fake", env=host)
+    assert "action" not in app.runner[sent][1], app.runner[sent:]
     app.saved = False
     # A text that says something else at the same place is one change, "A" -> "B", not one gone and one new. The
     # device came from --device, so the line names it.
@@ -1192,6 +1207,16 @@ with tempfile.TemporaryDirectory() as directory:
     assert gestures.returncode == 0, gestures.stdout + gestures.stderr
     assert app.runner == [("input.drag", {"from": {"x": 0, "y": 0}, "to": {"x": 100, "y": 0}, "ms": 600, "hold": 500, "through": [{"x": 110, "y": 60}]}),
                           ("input.pinch", {"x": 110, "y": 60, "from": 64, "to": 32, "ms": 300})], app.runner
+    # An activate step replays as an activate of the same element, with its --action: never a point, which activate
+    # refuses.
+    app.saved = False
+    assert ddp_in(directory, "walk", "start", "Rename", "--device", "runner-fake", env=host).returncode == 0
+    assert ddp_in(directory, "activate", "Save", "--action", "Rename", "--device", "runner-fake", env=host).returncode == 0
+    assert ddp_in(directory, "walk", "end", "pass", env=host).returncode == 0
+    app.saved, app.runner = False, []
+    renamed_again = ddp_in(directory, "walk", "replay", "rename", "--device", "runner-fake", env=host)
+    assert renamed_again.returncode == 0, renamed_again.stdout + renamed_again.stderr
+    assert app.runner == [("input.activate", {"frame": [10, 20, 200, 80], "label": "Save", "id": "save", "action": "Rename"})], app.runner
     # Two elements with one label are two names and two refs: the second ref touches the second element.
     app.rows, app.runner = True, []
     rows = ddp_in(directory, "tree", "--device", "runner-fake", env=host).stdout
