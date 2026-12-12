@@ -1690,7 +1690,7 @@ with tempfile.TemporaryDirectory() as directory:
     sim, emu = "5A9A96DD-128D-475C-B007-46F50ED266A7", "emulator-5990"
     for args, said in [(("set", "orientation", "landscape", "--device", sim), "no public way to rotate"),
                        (("set", "location", "200,10", "--device", sim), "location is LAT,LON"),
-                       (("set", "fold", "half", "--device", sim), "no fold for the simulator"),
+                       (("set", "fold", "half", "--device", sim), "has no foldable device"),
                        (("set", "fold", "sideways", "--device", emu), "fold is closed, half, open"),
                        (("push", "p.json", "--device", emu, "--app", "x"), "no local way to deliver a push"),
                        (("job", "7", "--device", sim, "--app", "x"), "only from the debugger"),

@@ -2092,7 +2092,7 @@ pub fn settings(args: &mut Args) -> Result<i32> {
                 "rotate with Simulator.app (Device > Rotate), or test landscape on Android"
             ),
             "fold" => fail!(
-                "ddp has no fold for the simulator yet",
+                "the simulator has no foldable device: Xcode 27.2 lists no device type with a hinge or a posture",
                 "not_supported",
                 "test the poses on an Android foldable emulator: ddp up --base <a foldable AVD>"
             ),
