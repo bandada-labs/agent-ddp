@@ -1488,8 +1488,9 @@ pub fn tree(args: &Args) -> Result<i32> {
         return Ok(0);
     }
     let refs = refs_for(&elements.iter().map(element_key).collect::<Vec<_>>())?;
-    for element in &elements {
-        say!("{}", tree_line(element, &refs));
+    let depths = depths(&elements);
+    for (element, depth) in elements.iter().zip(depths) {
+        say!("{}{}", "  ".repeat(depth), tree_line(element, &refs));
     }
     let front = screen.front_note(app.as_deref());
     let top = elements.first().map_or(String::new(), |e| window_title(&e["window"]));
@@ -1504,6 +1505,28 @@ pub fn tree(args: &Args) -> Result<i32> {
 }
 
 /// An element `wait` and `find` look for: `id` an id (or `Delete [2]`), `text` part of a label, any case.
+/// Each element's depth among the elements listed: how many listed parents it has above it, as the library's `tree`
+/// indents. A container the platform leaves out of the list adds no level.
+fn depths(elements: &[Value]) -> Vec<usize> {
+    let parents: HashMap<String, String> = elements
+        .iter()
+        .filter_map(|element| Some((element_key(element), element["parent"].as_str()?.to_string())))
+        .collect();
+    elements
+        .iter()
+        .map(|element| {
+            let mut depth = 0;
+            let mut key = element_key(element);
+            // A parent cycle cannot come from a tree, but a bad answer must not hang the command.
+            while let Some(parent) = parents.get(&key).filter(|_| depth < elements.len()) {
+                depth += 1;
+                key = parent.clone();
+            }
+            depth
+        })
+        .collect()
+}
+
 fn matches(element: &Value, by: &str, value: &str) -> bool {
     if by == "id" {
         element_key(element) == value || element["id"] == value
@@ -1736,6 +1759,18 @@ mod mac_only {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_tree_indents_by_the_parents_it_lists() {
+        let elements = vec![
+            json!({"type": "Window", "label": "Settings"}),
+            json!({"type": "Button", "label": "Close", "parent": "Settings"}),
+            json!({"type": "Cell", "label": "Wi-Fi", "parent": "Settings"}),
+            json!({"type": "Switch", "label": "On", "parent": "Wi-Fi"}),
+            json!({"type": "Text", "label": "Alone"}),
+        ];
+        assert_eq!(depths(&elements), vec![0, 1, 1, 2, 0]);
+    }
 
     fn looked(elements: Value) -> Vec<Value> {
         let mut frame = json!({ "elements": elements });

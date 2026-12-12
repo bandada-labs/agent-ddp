@@ -25,6 +25,7 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Changed
 
+- `tree --device` indents each line by the listed elements above it, as the library's `tree` does; before, every line started at the margin and only `--json` gave the parent. `ddp mcp` marks `ddp_skills`, `ddp_tree` and `ddp_tap` with `anthropic/alwaysLoad`, so Claude Code keeps them loaded. Ideas from mobai-mcp (Apache-2.0); no code was taken.
 
 - With `--json`, the lines `ddp up` prints while it makes a base or a snapshot go to stderr, so stdout holds only the answer.
 

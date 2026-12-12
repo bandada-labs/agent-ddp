@@ -30,7 +30,7 @@ Teams often pick React Native or Flutter partly because agent tooling was better
 
 ## MCP
 
-`ddp mcp` runs the same commands as MCP tools on stdio. `--tools` takes `core`, `live`, `checks` or `all`. The plain CLI is usually cheaper in tokens, so prefer it when the agent can run commands.
+`ddp mcp` runs the same commands as MCP tools on stdio. `--tools` takes `core`, `live`, `checks` or `all`. `ddp_skills`, `ddp_tree` and `ddp_tap` carry `_meta: {"anthropic/alwaysLoad": true}`, so a client that loads tools only when the agent searches for them (Claude Code) still has the guide and the first two at hand; the rest wait for a search. The plain CLI is usually cheaper in tokens, so prefer it when the agent can run commands.
 
 ```json
 {

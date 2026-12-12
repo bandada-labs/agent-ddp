@@ -407,6 +407,9 @@ with tempfile.TemporaryDirectory() as directory:
     ]) + "\n"
     answers = [json.loads(line) for line in ddp_in(directory, "mcp", stdin=calls).stdout.splitlines()]
     assert any(tool["name"] == "ddp_tree" for tool in answers[1]["result"]["tools"])
+    # The guide and the first two tools stay loaded in a client that defers the rest; no other tool asks for it.
+    loaded = {tool["name"] for tool in answers[1]["result"]["tools"] if tool.get("_meta", {}).get("anthropic/alwaysLoad")}
+    assert loaded == {"ddp_skills", "ddp_tree", "ddp_tap"}, loaded
     every = [json.loads(line) for line in ddp_in(directory, "mcp", "--tools", "all", stdin=calls).stdout.splitlines()]
     names = {tool["name"] for tool in every[1]["result"]["tools"]}
     assert {"ddp_launch", "ddp_state", "ddp_events", "ddp_storage", "ddp_perf", "ddp_crash", "ddp_swipe", "ddp_compare"} <= names, names

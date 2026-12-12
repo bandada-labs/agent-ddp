@@ -71,6 +71,10 @@ pub fn view(args: &mut Args) -> Result<i32> {
     Ok(0)
 }
 
+/// The tools a client that defers tools until it searches for them (Claude Code) keeps loaded anyway: the guide, which
+/// names the rest, and the two an agent calls first on any screen. Every other tool waits until the agent asks for it.
+const ALWAYS_LOADED: [&str; 3] = ["skills", "tree", "tap"];
+
 const MCP_PROFILES: [(&str, &[&str]); 3] = [
     (
         "core",
@@ -154,11 +158,15 @@ pub fn mcp(args: &mut Args) -> Result<i32> {
     let parser = crate::args::parser();
     let tools: Vec<Value> = wanted.iter().map(|name| {
         let about = parser.find_subcommand(name).and_then(|command| command.get_about()).map(|about| about.to_string()).unwrap_or_default();
-        json!({
+        let mut tool = json!({
             "name": format!("ddp_{name}"),
             "description": format!("ddp {name}: {about}. Pass the arguments as you would after `ddp {name}` on a command line; `--help` as the arguments lists them."),
             "inputSchema": {"type": "object", "properties": {"args": {"type": "string"}}},
-        })
+        });
+        if ALWAYS_LOADED.contains(name) {
+            tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+        }
+        tool
     }).collect();
     let reply = |id: &Value, result: Option<Value>, error: Option<Value>| {
         let mut body = json!({"jsonrpc": "2.0", "id": id});
