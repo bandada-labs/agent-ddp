@@ -1057,10 +1057,8 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         device["renderer"] = json!(renderer);
     }
     // Written down while it runs: once the process is gone nothing says which images were its own.
-    let mut images: Vec<String> =
-        held_temp_images(emulator.process.id()).iter().map(|image| image.display().to_string()).collect();
-    images.sort();
-    images.dedup();
+    emulator.note_temp_images();
+    let images: Vec<String> = emulator.temp_images.iter().map(|image| image.display().to_string()).collect();
     if !images.is_empty() {
         device["temp"] = json!(images);
     }
@@ -1327,7 +1325,7 @@ fn start_emulator(
     command.stdin(Stdio::null()).stdout(out).stderr(err);
     let process =
         command.spawn().map_err(|e| failure(format!("could not start the emulator: {e}"), "boot_failed", None))?;
-    Ok(Emulator { process, log_file })
+    Ok(Emulator { process, log_file, temp_images: Vec::new() })
 }
 
 /// What the emulator writes when it gives up on drawing; it does not end by itself then.
@@ -1337,6 +1335,26 @@ const NO_RENDERER: &str = "Could not start renderer";
 struct Emulator {
     process: Child,
     log_file: PathBuf,
+    /// Its overlays in the temp folder, noted while it boots: one that dies before the boot ends leaves them, and once
+    /// its process is gone nothing else says which were its own.
+    temp_images: Vec<PathBuf>,
+}
+
+impl Emulator {
+    fn note_temp_images(&mut self) {
+        self.temp_images.extend(held_temp_images(self.process.id()));
+        self.temp_images.sort();
+        self.temp_images.dedup();
+    }
+
+    /// Removes the overlays noted for it, only once its process has ended.
+    fn remove_temp_images_once_ended(&mut self) {
+        if matches!(self.process.try_wait(), Ok(Some(_))) {
+            for image in self.temp_images.drain(..) {
+                let _ = std::fs::remove_file(image);
+            }
+        }
+    }
 }
 
 fn emulator_log(port: u16) -> PathBuf {
@@ -1409,6 +1427,7 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
         }
         if let Ok(Some(status)) = emulator.process.try_wait() {
             let how = status.code().map(|code| format!("exit {code}")).unwrap_or_else(|| "ended by a signal".into());
+            emulator.remove_temp_images_once_ended();
             fail!(
                 format!(
                     "the emulator ended before {serial} booted ({how}).{} It said:{}",
@@ -1423,6 +1442,7 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
         if std::fs::read_to_string(&emulator.log_file).is_ok_and(|said| said.contains(NO_RENDERER)) {
             let _ = emulator.process.kill();
             let _ = emulator.process.wait();
+            emulator.remove_temp_images_once_ended();
             fail!(
                 format!(
                     "the emulator could not start its renderer, so {serial} is stopped. It said:{}",
@@ -1432,10 +1452,12 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
                 "ddp up --platform android --gpu software, or check that DISPLAY names a display this user may use"
             );
         }
+        emulator.note_temp_images();
         std::thread::sleep(Duration::from_millis(500));
     }
     let _ = emulator.process.kill();
     let _ = emulator.process.wait();
+    emulator.remove_temp_images_once_ended();
     fail!(
         format!(
             "{serial} did not finish booting in {}s; the emulator is stopped. It said:{}",

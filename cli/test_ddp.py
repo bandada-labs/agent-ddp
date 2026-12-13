@@ -1542,13 +1542,14 @@ with tempfile.TemporaryDirectory() as directory:
     # refuses the writable boot that saves one. Fakes only: the emulator is a script, adb answers from a pid file.
     crash = Path(directory, "crash")
     crash_sdk = crash / "sdk"
-    for folder in ("emulator", "platform-tools", "home/.ddp", "run"):
-        (crash / folder if folder in ("home/.ddp", "run") else crash_sdk / folder).mkdir(parents=True, exist_ok=True)
+    for folder in ("emulator", "platform-tools", "home/.ddp", "run", "tmp/android-me"):
+        (crash / folder if folder in ("home/.ddp", "run", "tmp/android-me") else crash_sdk / folder).mkdir(parents=True, exist_ok=True)
     fake_emulator = crash_sdk / "emulator" / "emulator"
     fake_emulator.write_text(f"""#!/bin/bash
 if [ "$1" = "-list-avds" ]; then echo ddp_base; exit 0; fi
 echo "$*" >> {crash}/starts
-if [ -e {crash}/die-with ]; then how=$(cat {crash}/die-with); rm {crash}/die-with; sleep 1
+if [ -e {crash}/die-with ]; then how=$(cat {crash}/die-with); rm {crash}/die-with
+  exec 3> {crash}/tmp/android-me/overlay-$$.qcow2; sleep 1.5
   if [ "$how" = signal ]; then kill -SEGV $$; else exit 3; fi
 fi
 echo $$ > {crash}/alive
@@ -1567,7 +1568,7 @@ exit 0
 """)
     crash_adb.chmod(0o755)
     crashing = {"HOME": str(crash / "home"), "ANDROID_HOME": str(crash_sdk), "ANDROID_SDK_ROOT": str(crash_sdk),
-                "PATH": f"{crash_adb.parent}:{os.environ['PATH']}"}
+                "PATH": f"{crash_adb.parent}:{os.environ['PATH']}", "TMPDIR": str(crash / "tmp")}
     crash_run = str(crash / "run")
 
     def stop_fake_emulator():
@@ -1585,6 +1586,8 @@ exit 0
     assert retried.returncode == 0 and json.loads(retried.stdout).get("boot_retried") is True, retried.stdout + retried.stderr
     assert "ended by a signal before emulator-5560 booted, so it is started once more" in retried.stderr, retried.stderr
     assert (crash / "run" / ".ddp" / "emulator-5560.died.log").exists() and len((crash / "starts").read_text().splitlines()) == 2
+    # mb-6zgn3: the overlay the crashed one held in the temp folder goes with it.
+    assert not list((crash / "tmp" / "android-me").iterdir()), list((crash / "tmp" / "android-me").iterdir())
     ddp_in(crash_run, "down", "emulator-5560", env=crashing)
     (crash / "starts").write_text("")
     (crash / "die-with").write_text("exit")
@@ -1592,6 +1595,7 @@ exit 0
     assert exited.returncode == 1 and json.loads(exited.stdout)["code"] == "emulator_died", exited.stdout + exited.stderr
     assert "exit 3" in exited.stdout and "started once more" not in exited.stderr, exited.stdout + exited.stderr
     assert len((crash / "starts").read_text().splitlines()) == 1
+    assert not list((crash / "tmp" / "android-me").iterdir()), list((crash / "tmp" / "android-me").iterdir())
     # Another emulator of ddp_base runs (read-only, as a gate's first one): --gpu vulkan has no snapshot to load,
     # and ddp boots cold at once instead of a writable boot the emulator would turn down.
     other = subprocess.Popen([str(fake_emulator), "-avd", "ddp_base", "-port", "5554", "-read-only"],
