@@ -1266,14 +1266,42 @@ with tempfile.TemporaryDirectory() as directory:
     second_walk = Path(directory, ".ddp", "walks", "press-the-second.jsonl")
     header, step, *rest = [json.loads(line) for line in second_walk.read_text().splitlines()]
     header["platform"] = "ios"
-    for walked_key, pressed, code in (("Delete [2]", [[0, 400, 100, 50]], 0), ("Delete [7]", [], 1)):
+    # A plain name is the first of several only when the walk saw several too.
+    for walked_key, saw_several, pressed, code in (
+            ("Delete [2]", False, [[0, 400, 100, 50]], 0), ("Delete", True, [[0, 300, 100, 50]], 0),
+            ("Delete", False, [], 1), ("Delete [7]", False, [], 1)):
         step["places"][0]["seen"]["key"] = walked_key
+        step["places"][0]["first_of_several"] = saw_several
         second_walk.write_text("".join(json.dumps(line) + "\n" for line in (header, step, *rest)))
         app.runner = []
         elsewhere = ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
         assert elsewhere.returncode == code and [params["frame"] for _, params in app.runner] == pressed, \
             elsewhere.stdout + elsewhere.stderr + str(app.runner)
-    assert "several elements on screen have that name" in elsewhere.stdout, elsewhere.stdout
+        assert code == 0 or "several elements on screen have that name" in elsewhere.stdout, elsewhere.stdout
+    # A tap there is no guess either.
+    step["command"], step["argv"] = "tap", ["tap", "Delete"]
+    second_walk.write_text("".join(json.dumps(line) + "\n" for line in (header, step)))
+    tapped = ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
+    assert tapped.returncode == 1 and "several elements on screen have that name" in tapped.stdout and app.runner == [], tapped.stdout
+    # A scroll in the first of two with one name, given by its ref, replays in the same one. The walk notes that the
+    # name was shared.
+    first_ref = re.search(r'(@e\d+) Button "Delete" \[0,300 100x50\]', rows).group(1)
+    assert ddp_in(directory, "walk", "start", "Scroll in one", "--device", "runner-fake", env=host).returncode == 0
+    ddp_in(directory, "scroll", "down", "--in", first_ref, "--device", "runner-fake", env=host)
+    ddp_in(directory, "tap", first_ref, "--device", "runner-fake", env=host)
+    ddp_in(directory, "walk", "expect", "Delete [2]", "--device", "runner-fake", env=host)
+    assert ddp_in(directory, "walk", "end", "pass", env=host).returncode == 0
+    walked, app.runner = app.runner, []
+    scrolled = ddp_in(directory, "walk", "replay", "scroll-in-one", "--device", "runner-fake", env=host)
+    assert scrolled.returncode == 0 and app.runner == walked and len(walked) == 2, scrolled.stdout + scrolled.stderr + str(app.runner)
+    noted = [json.loads(line) for line in Path(directory, ".ddp", "walks", "scroll-in-one.jsonl").read_text().splitlines()]
+    assert noted[2]["places"][0]["first_of_several"] is True, noted[2]
+    # One of the two gone: the expected second one is not on screen.
+    only_expect = Path(directory, ".ddp", "walks", "scroll-in-one.jsonl")
+    only_expect.write_text("".join(json.dumps(line) + "\n" for line in (noted[0], {**noted[3], "given": "Delete [3]", "seen": {**noted[3]["seen"], "key": "Delete [3]"}})))
+    too_few = ddp_in(directory, "walk", "replay", "scroll-in-one", "--device", "runner-fake", env=host)
+    assert too_few.returncode == 1 and "fewer than 3 on screen" in too_few.stdout, too_few.stdout + too_few.stderr
+    app.runner, app.scrolled = [], False
     # Only the library says whether a switch is on: a walk with a toggle is refused without it, before any step.
     no_switch = ddp_in(directory, "walk", "replay", "switch-it-on", "--device", "runner-fake", env=host)
     assert no_switch.returncode == 1 and "switch-it-on has a toggle" in no_switch.stderr and app.runner == [], no_switch.stdout + no_switch.stderr

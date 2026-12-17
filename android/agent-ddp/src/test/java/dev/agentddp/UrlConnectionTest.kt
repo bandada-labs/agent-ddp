@@ -157,6 +157,26 @@ class UrlConnectionTest {
     }
 
     @Test
+    fun aWholeBodyThatItsMaskMakesFitIsNotCalledCut() {
+        val body = """{"password":"${"s".repeat(17_000)}","amount":1}""".toByteArray()
+        val shown = JSONObject(Redactor(emptyList()).body(body, body.size.toLong())!!)
+        assertEquals("[redacted]", shown.getString("password"))
+        assertEquals(1, shown.getInt("amount"))
+    }
+
+    @Test
+    fun aRegisteredValueIsMaskedEscapedAndWhereTheCutSplitsIt() {
+        val redactor = Redactor(listOf("ab/cd==", "a\"quote"))
+        assertEquals("""{"a":"[redacted]",""", redactor.body("""{"a":"ab\/cd==",""".toByteArray()))
+        assertEquals("[redacted]", JSONObject(redactor.body("""{"a":"a\"quote"}""".toByteArray())!!).getString("a"))
+        assertEquals("plain [redacted]... [cut at 16 KB]", redactor.body("plain ab/cd=".toByteArray(), 99))
+    }
+
+    @Test
+    fun oneJsonValuePerLineShowsEveryLine() =
+        assertEquals("{\"a\":1}\n{\"token\":\"[redacted]\"}", Redactor(emptyList()).body("{\"a\":1}\n{\"token\":\"s\"}".toByteArray()))
+
+    @Test
     fun aBodyCutShortSaysSoWhenItsMaskMakesItFit() {
         val body = """{"token":"${"s".repeat(600)}","x":"${"y".repeat(20_000)}""".toByteArray().copyOf(Redactor.BODY_LIMIT + 1)
         assertTrue(Redactor(emptyList()).body(body)!!.endsWith("... [cut at 16 KB]"))

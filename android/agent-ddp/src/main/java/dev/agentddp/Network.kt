@@ -163,8 +163,8 @@ internal object NetworkLog {
             .put("requestHeaders", JSONObject(redactor.headers(requestHeaders)))
             .put("requestBytes", requestBytes).put("responseBytes", responseBytes)
             .put("responseHeaders", JSONObject(redactor.headers(responseHeaders)))
-        redactor.body(requestBody)?.let { entry.put("requestBody", it) }
-        redactor.body(responseBody)?.let { entry.put("responseBody", it) }
+        redactor.body(requestBody, requestBytes)?.let { entry.put("requestBody", it) }
+        redactor.body(responseBody, responseBytes)?.let { entry.put("responseBody", it) }
         status?.let { entry.put("status", it) }
         error?.let { entry.put("error", redactor.text(it)) }
         extra?.keys()?.forEach { entry.put(it, extra.get(it)) }
@@ -188,7 +188,7 @@ internal object NetworkLog {
         val index = entries.indexOfFirst { it.optString("id") == id }
         if (index < 0) return@synchronized
         val amended = JSONObject(entries[index].toString())
-        redactor.body(responseBody)?.let { amended.put("responseBody", it) }
+        redactor.body(responseBody, responseBytes)?.let { amended.put("responseBody", it) }
         responseBytes?.let { amended.put("responseBytes", it) }
         entries[index] = amended
     }
@@ -215,6 +215,8 @@ internal class Redactor(private val values: List<String>) {
     companion object {
         const val BODY_LIMIT = 16 * 1024
         const val MASK = "[redacted]"
+        /** Fewer characters than this at a cut are as likely the start of any other word. */
+        private const val SHOWN_OF_CUT_VALUE = 3
         private const val UNREADABLE = "[redacted from here: not valid JSON]"
         /** What servers put before JSON: a byte order mark, or a prefix that keeps a script tag from running it. */
         private val beforeJson = Regex("""^[\uFEFF\s]*(?:\)\]\}',?|while\s*\(1\);|for\s*\(;;\);)?\s*(?=[{\[])""")
@@ -224,7 +226,10 @@ internal class Redactor(private val values: List<String>) {
         fun isSecret(name: String) = secretName.containsMatchIn(name)
     }
 
-    fun text(text: String) = values.filter { it.isNotEmpty() }.fold(text) { result, value -> result.replace(value, MASK) }
+    /** The values the app registered, masked as they are and as JSON may write them (Android's escapes each `/`). */
+    fun text(text: String) = values.filter { it.isNotEmpty() }.fold(text) { result, value ->
+        result.replace(value, MASK).replace(value.replace("/", "\\/"), MASK)
+    }
 
     fun headers(headers: Map<String, String>) = headers.mapValues { (name, value) -> if (isSecret(name)) MASK else text(value) }
 
@@ -237,16 +242,20 @@ internal class Redactor(private val values: List<String>) {
         return text(url.substringBefore('?') + "?" + cleaned)
     }
 
-    /** [bytes] is the whole body, or its first [BODY_LIMIT] + 1 bytes. */
-    fun body(bytes: ByteArray?): String? {
+    /** [bytes] is the body or its start, [size] how long the whole is; not known, over [BODY_LIMIT] bytes are a start. */
+    fun body(bytes: ByteArray?, size: Long? = null): String? {
         if (bytes == null || bytes.isEmpty()) return null
         val decoded = bytes.toString(Charsets.UTF_8)
-        val isCut = bytes.size > BODY_LIMIT
-        // The cut can fall inside a character.
-        val string = if (isCut) decoded.trimEnd('�') else decoded
+        val isCut = if (size != null) size > bytes.size else bytes.size > BODY_LIMIT
+        // The cut can fall inside a character, or inside a value that is not to be shown.
+        val string = if (isCut) withoutCutValue(decoded.trimEnd('�')) else decoded
         if (string.contains('�')) return "<${bytes.size} bytes, not text>"
         val start = beforeJson.find(string)?.range?.last?.plus(1) ?: 0
-        val json = runCatching { JSONTokener(string.substring(start)).nextValue() }.getOrNull()
+        val json = runCatching {
+            val tokener = JSONTokener(string.substring(start))
+            // With more after it (a JSON value per line), the first value is not the body.
+            tokener.nextValue().takeIf { tokener.nextClean() == '\u0000' }
+        }.getOrNull()
         val cleaned = when {
             json is JSONObject || json is JSONArray -> redactJson(json).toString()
             // Cut, or not quite JSON: it does not parse, and its secrets are still not to be shown.
@@ -254,6 +263,11 @@ internal class Redactor(private val values: List<String>) {
             else -> string
         }
         return cut(text(cleaned), isCut)
+    }
+
+    private fun withoutCutValue(text: String): String = values.fold(text) { result, value ->
+        val cutAt = (value.length - 1 downTo SHOWN_OF_CUT_VALUE + 1).firstOrNull { result.endsWith(value.take(it)) }
+        if (cutAt == null) result else result.dropLast(cutAt) + MASK
     }
 
     /**
@@ -326,7 +340,8 @@ internal class Redactor(private val values: List<String>) {
         is JSONObject -> JSONObject().also { result ->
             value.keys().forEach { key -> result.put(key, if (isSecret(key)) MASK else redactJson(value.get(key))) }
         }
-        is JSONArray -> JSONArray((0 until value.length()).map { redactJson(value.get(it)) })
+        is JSONArray -> JSONArray((0 until value.length()).map { redactJson(value.opt(it)) })
+        is String -> text(value)
         else -> value
     }
 

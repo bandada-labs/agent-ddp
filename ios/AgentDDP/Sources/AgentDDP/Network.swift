@@ -190,8 +190,12 @@ struct Redactor {
         secretName.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
     }
 
+    /// The values the app registered, masked as they are and as JSON may write them (some escape each `/`).
     func text(_ text: String) -> String {
-        values.filter { !$0.isEmpty }.reduce(text) { $0.replacingOccurrences(of: $1, with: Self.mask) }
+        values.filter { !$0.isEmpty }.reduce(text) {
+            $0.replacingOccurrences(of: $1, with: Self.mask)
+                .replacingOccurrences(of: $1.replacingOccurrences(of: "/", with: "\\/"), with: Self.mask)
+        }
     }
 
     func headers(_ headers: [String: String]) -> [String: String] {
@@ -208,12 +212,110 @@ struct Redactor {
 
     func body(_ data: Data?) -> String? {
         guard let data, !data.isEmpty else { return nil }
-        if let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed),
-           let cleaned = try? JSONSerialization.data(withJSONObject: redactJSON(json), options: [.sortedKeys, .fragmentsAllowed]) {
-            return cut(text(String(decoding: cleaned, as: UTF8.self)))
-        }
+        if let cleaned = redactedJSON(data) { return cut(cleaned) }
         guard let string = String(data: data, encoding: .utf8) else { return "<\(data.count) bytes, not text>" }
-        return cut(text(string))
+        let whole = NSRange(string.startIndex..., in: string)
+        guard let prefix = Self.beforeJSON.firstMatch(in: string, range: whole), let found = Range(prefix.range, in: string) else {
+            return cut(text(string))
+        }
+        let json = String(string[found.upperBound...])
+        if let cleaned = redactedJSON(Data(json.utf8)) { return cut(cleaned) }
+        // Not quite JSON, and its secrets are still not to be shown. Only as much as is shown is read through.
+        let masked = text(json)
+        guard masked.utf8.count > Self.bodyLimit else { return Self.redactJSONText(masked) }
+        return Self.redactJSONText(String(decoding: masked.utf8.prefix(Self.bodyLimit), as: UTF8.self)) + Self.cutNote
+    }
+
+    private func redactedJSON(_ data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed),
+              let cleaned = try? JSONSerialization.data(withJSONObject: redactJSON(json),
+                                                        options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes])
+        else { return nil }
+        return text(String(decoding: cleaned, as: UTF8.self))
+    }
+
+    private static let unreadable = "[redacted from here: not valid JSON]"
+    private static let cutNote = "... [cut at 16 KB]"
+    /// What servers put before JSON: a byte order mark, or a prefix that keeps a script tag from running it.
+    private static let beforeJSON = try! NSRegularExpression(
+        pattern: #"^[\uFEFF\s]*(?:\)\]\}',?|while\s*\(1\);|for\s*\(;;\);)?\s*(?=[{\[])"#)
+    /// What JSON has outside its strings. A literal cut by the end of the text counts.
+    private static let literals = try! NSRegularExpression(
+        pattern: #"[{}\[\],:\s]+|-?[0-9][0-9.eE+-]*(?![\w'"])|(?:true|false|null)(?![\w'"])|(?:-|t|tr|tru|f|fa|fal|fals|n|nu|nul)$"#)
+    private static let quote = UInt16(UInt8(ascii: "\""))
+    private static let backslash = UInt16(UInt8(ascii: "\\"))
+
+    /// JSON text that does not parse, with the value after each secret name masked, up to where the text ends. Where it
+    /// stops being JSON (a quote too many, a name without quotes) nothing says any more what is a name and what a value,
+    /// so the rest is masked whole. The Android library does the same (Network.kt).
+    private static func redactJSONText(_ json: String) -> String {
+        let text = Array(json.utf16)
+        func slice(_ from: Int, _ to: Int) -> String { String(decoding: text[from..<to], as: UTF16.self) }
+        func afterSpace(_ from: Int) -> Int { text[from...].firstIndex { !isSpace($0) } ?? text.count }
+        func endsWell(_ from: Int) -> Bool {
+            let next = afterSpace(from)
+            return next == text.count || ":,}]".utf16.contains(text[next])
+        }
+        var result = ""
+        var at = 0
+        while at < text.count {
+            guard text[at] == quote else {
+                let literal = literals.rangeOfFirstMatch(in: json, options: .anchored, range: NSRange(location: at, length: text.count - at))
+                guard literal.location != NSNotFound else { return result + unreadable }
+                result += slice(at, at + literal.length)
+                at += literal.length
+                continue
+            }
+            let nameEnd = endOfString(text, at)
+            let colon = afterSpace(nameEnd)
+            let raw = slice(at, nameEnd)
+            let name = (try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed)) as? String ?? raw
+            if colon < text.count, text[colon] == UInt16(UInt8(ascii: ":")), isSecret(name) {
+                result += slice(at, colon + 1) + "\"\(mask)\""
+                at = endOfValue(text, afterSpace(colon + 1))
+            } else {
+                // A string that the next character does not end as JSON would: its quote was inside a value.
+                guard endsWell(nameEnd) else { return result + unreadable }
+                result += raw
+                at = nameEnd
+            }
+            guard endsWell(at) else { return result + unreadable }
+        }
+        return result
+    }
+
+    private static func isSpace(_ unit: UInt16) -> Bool { unit == 32 || (9...13).contains(unit) }
+
+    /// After the closing quote of the string that opens at `from`, or the end of the text.
+    private static func endOfString(_ text: [UInt16], _ from: Int) -> Int {
+        var at = from + 1
+        while at < text.count, text[at] != quote { at += text[at] == backslash ? 2 : 1 }
+        return min(at + 1, text.count)
+    }
+
+    private static func endOfValue(_ text: [UInt16], _ from: Int) -> Int {
+        var depth = 0
+        var at = from
+        while at < text.count {
+            switch text[at] {
+            case quote:
+                at = endOfString(text, at)
+                if depth == 0 { return at }
+                continue
+            case UInt16(UInt8(ascii: "{")), UInt16(UInt8(ascii: "[")):
+                depth += 1
+            case UInt16(UInt8(ascii: "}")), UInt16(UInt8(ascii: "]")):
+                if depth == 0 { return at }
+                depth -= 1
+                if depth == 0 { return at + 1 }
+            case UInt16(UInt8(ascii: ",")) where depth == 0:
+                return at
+            default:
+                break
+            }
+            at += 1
+        }
+        return text.count
     }
 
     private func redactJSON(_ value: Any) -> Any {
@@ -221,12 +323,13 @@ struct Redactor {
             return object.reduce(into: [String: Any]()) { $0[$1.key] = Self.isSecret($1.key) ? Self.mask : redactJSON($1.value) }
         }
         if let array = value as? [Any] { return array.map(redactJSON) }
+        if let string = value as? String { return text(string) }
         return value
     }
 
     private func cut(_ text: String) -> String {
         text.utf8.count <= Self.bodyLimit ? text
-            : String(decoding: text.utf8.prefix(Self.bodyLimit), as: UTF8.self) + "... [cut at 16 KB]"
+            : String(decoding: text.utf8.prefix(Self.bodyLimit), as: UTF8.self) + Self.cutNote
     }
 }
 #endif

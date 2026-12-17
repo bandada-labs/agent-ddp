@@ -77,7 +77,13 @@ pub fn tap(args: &mut Args) -> Result<i32> {
     }
     let (outcome, new) = outcome(&settled, &after, &changed, still_changing)?;
     let shown = json!({"appeared": appeared(&session, &settled, &after, &busy)?});
-    note(&py::str(&session["platform"]), vec![(key.clone(), (x, y), Some(seen(&element)))], &new, shown);
+    note(
+        &py::str(&session["platform"]),
+        vec![(key.clone(), (x, y), Some(seen(&element)))],
+        settled.elements(),
+        &new,
+        shown,
+    );
     let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
     say!("tapped {key} at ({x:.0}, {y:.0}){notes}; {outcome}");
     Ok(0)
@@ -115,7 +121,13 @@ pub fn toggle(args: &mut Args) -> Result<i32> {
     // In a walk this is a step whether or not a touch was needed: a replay may find it the other way.
     let walked = |at: (f64, f64)| {
         let place = (key.clone(), at, Some(seen(&element)));
-        note(&py::str(&session["platform"]), vec![place], &[], json!({"to": on_off(wanted)}));
+        note(
+            &py::str(&session["platform"]),
+            vec![place],
+            before.frames.last().unwrap().elements(),
+            &[],
+            json!({"to": on_off(wanted)}),
+        );
     };
     if now == wanted {
         let [x, y, w, h] = rect(&element["frame"]);
@@ -564,11 +576,18 @@ fn appeared(session: &Value, settled: &Frame, after: &Frame, busy: &BTreeSet<Str
     Ok(appeared.into_iter().filter(|l| later.contains(l)).collect())
 }
 
-pub fn note(platform: &str, places: Vec<(String, (f64, f64), Option<Value>)>, new: &[String], given: Value) {
+/// `elements`: the screen the places were found on.
+pub fn note(
+    platform: &str,
+    places: Vec<(String, (f64, f64), Option<Value>)>,
+    elements: &[Value],
+    new: &[String],
+    given: Value,
+) {
     let mut note = json!({
         "mode": "sdk",
         "platform": platform,
-        "places": places.into_iter().map(|(given, at, seen)| json!({"given": given, "at": [at.0, at.1], "seen": seen})).collect::<Vec<_>>(),
+        "places": places.into_iter().map(|(given, at, seen)| crate::walk::place_note(&given, at, seen, elements)).collect::<Vec<_>>(),
         "new": new,
     });
     if let (Some(note), Some(given)) = (note.as_object_mut(), given.as_object()) {
@@ -591,6 +610,7 @@ fn tap_point(session: &Value, at: (f64, f64)) -> Result<i32> {
     note(
         &py::str(&session["platform"]),
         vec![(format!("{},{}", at.0, at.1), at, under(&settled, at))],
+        settled.elements(),
         &new,
         json!({"appeared": appeared(session, &settled, &after, &busy)?}),
     );
@@ -749,7 +769,7 @@ pub fn gesture(args: &mut Args) -> Result<i32> {
     } else {
         json!({"appeared": appeared(&session, &settled, &after, &busy)?, "ms_given": args.duration.as_deref().map(crate::state::parse_ms).transpose()?})
     };
-    note(&py::str(&session["platform"]), places, &new, given);
+    note(&py::str(&session["platform"]), places, frame.elements(), &new, given);
     let places = match to {
         Some(to) => {
             let via: String = through.iter().map(|at| format!(" -> ({:.0}, {:.0})", at.0, at.1)).collect();
@@ -828,7 +848,7 @@ pub fn scroll(args: &Args, session: &Value) -> Result<i32> {
         let (changed, after, still_changing) = wait_for_change(session, &settled, &busy)?;
         let (outcome, new) = outcome(&settled, &after, &changed, still_changing)?;
         let outcome = outcome.replace("; look again before a second tap", "");
-        note(&platform, Vec::new(), &new, given);
+        note(&platform, Vec::new(), &[], &new, given);
         say!("scroll {direction}; {outcome}");
         return Ok(0);
     };
@@ -841,7 +861,7 @@ pub fn scroll(args: &Args, session: &Value) -> Result<i32> {
             let more = if found.len() > 1 { format!(" (+{} more)", found.len() - 1) } else { String::new() };
             let ms = started.elapsed().as_millis();
             given["ms"] = json!(ms);
-            note(&platform, Vec::new(), &[], given);
+            note(&platform, Vec::new(), &[], &[], given);
             say!(
                 "scroll {direction} --to {target}: {} {key} {}{more} on screen after {} in {ms}ms",
                 refs[&key],

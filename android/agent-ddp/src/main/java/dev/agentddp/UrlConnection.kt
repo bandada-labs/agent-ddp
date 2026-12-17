@@ -152,9 +152,9 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
         return try {
             call()
         } catch (misuse: ProtocolException) {
-            // The call was wrong (a body on a GET), the request was not sent: the app may still send it, with more
-            // headers.
-            if (isFirst) synchronized(this) { startedAt = 0L }
+            // The call was wrong (a body on a GET), and no failed request. Where it did not connect, the app may still
+            // add headers; Android connects first, and its headers cannot be read again.
+            if (isFirst && runCatching { connection.requestProperties }.isSuccess) synchronized(this) { startedAt = 0L }
             throw misuse
         } catch (error: IOException) {
             failed(error)

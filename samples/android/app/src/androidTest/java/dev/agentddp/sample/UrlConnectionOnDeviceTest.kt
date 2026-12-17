@@ -48,6 +48,18 @@ class UrlConnectionOnDeviceTest {
         }
         assertEquals(200, listed.getInt("status"))
         assertFalse(listed.has("error"))
+        assertEquals("tests", listed.getJSONObject("requestHeaders").getString("X-Client"))
+    }
+
+    /** Android's JSON parser keeps a null after a trailing comma, and writes each `/` as `\/`. */
+    @Test
+    fun aBodyOnlyAndroidReadsThisWayIsStillMasked() {
+        AgentDdpNetwork.redact("ab/cd==")
+        val listed = answering("200 OK", """{"items":[1,2,],"auth":"ab/cd=="}""") { connection ->
+            connection.inputStream.use { it.readBytes() }
+        }
+        AgentDdpNetwork.redact()
+        assertEquals("""{"items":[1,2,null],"auth":"[redacted]"}""", listed.getString("responseBody"))
     }
 
     private fun answering(status: String, body: String, use: (HttpURLConnection) -> Unit): JSONObject {

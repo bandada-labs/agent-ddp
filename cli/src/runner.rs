@@ -1201,7 +1201,7 @@ fn perform(
     let mut note = json!({
         "mode": "device",
         "platform": platform,
-        "places": places.iter().map(|p| json!({"given": p.given, "at": [p.at.0, p.at.1], "seen": p.seen})).collect::<Vec<_>>(),
+        "places": places.iter().map(|p| crate::walk::place_note(&p.given, p.at, p.seen.clone(), &settled)).collect::<Vec<_>>(),
         "new": change.new.iter().map(display).collect::<Vec<_>>(),
         // A window that opened or closed: what is new in the window shown, not the whole window read again.
         "appeared": confirmed(&mut screen, match window.is_empty() {
@@ -1452,6 +1452,9 @@ pub fn scroll(args: &Args) -> Result<i32> {
         if let Some(text) = text {
             given[field] = json!(text);
         }
+    }
+    if within_from_ref {
+        given["in_ref"] = json!(true);
     }
     let Some(target) = target else {
         return perform(args, &format!("scroll {direction}"), given, |elements, device, screen| {

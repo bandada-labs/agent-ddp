@@ -958,12 +958,11 @@ impl Simulator {
         let own: Id = unsafe { send1(answer, "objectForKey:", ns_number(CUSTOM_ACTIONS)) };
         for at in 0..count_of(own) {
             let entry: Id = unsafe { send1(own, "objectAtIndex:", at) };
-            if !is_a(entry, c"NSDictionary") {
-                continue;
-            }
-            if let Some(name) = text_of(unsafe { send1(entry, "objectForKey:", ns_string("AXPCustomActionName")) }) {
-                actions.push((name, CUSTOM, entry));
-            }
+            let name = is_a(entry, c"NSDictionary")
+                .then(|| unsafe { send1(entry, "objectForKey:", ns_string("AXPCustomActionName")) })
+                .and_then(text_of)
+                .ok_or_else(|| missing(ACCESSIBILITY_HOOK, "the name of an element's own action"))?;
+            actions.push((name, CUSTOM, entry));
         }
         let names: Vec<&str> = actions.iter().map(|(name, ..)| name.as_str()).collect();
         match crate::runner::named_action(&names, asked) {

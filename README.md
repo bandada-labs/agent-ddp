@@ -70,7 +70,7 @@ In Claude Code the skill also comes as a plugin. It only tells the agent when to
 ## Lighter devices
 
 <p align="center">
-  <img alt="Host memory per device, before and after 0.7.0: an iOS simulator from 2.5 GB to 0.6 GB (-76%), an Android emulator from 3.3 GB to 2.4-2.8 GB while a 591-test app suite ran and passed as before" src="https://raw.githubusercontent.com/bandada-labs/agent-ddp/main/docs/assets/card-memory.svg" width="100%">
+  <img alt="Host memory per device, before and after 0.7.0: an iOS simulator from 2.5 GB to 0.8 GB (-66%) while a 2316-test app suite ran with the same results, an Android emulator from 3.3 GB to 2.4-2.8 GB while a 591-test suite ran and passed as before" src="https://raw.githubusercontent.com/bandada-labs/agent-ddp/main/docs/assets/card-memory.svg" width="100%">
 </p>
 
 From 0.7.0 `ddp up` boots every device slim: iOS keeps 173 background services off from the first boot (table from [simslim](https://github.com/MobAI-App/simslim), MIT), Android gets 1792 MB with `-lowram` and its built-in apps off. `--full` gives the stock device back, `--keep` keeps what your app needs.

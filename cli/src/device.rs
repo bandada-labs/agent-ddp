@@ -172,10 +172,12 @@ pub fn type_text(args: &mut Args) -> Result<i32> {
     let text = args.value.clone().unwrap_or_default();
     let mut control = open(&session)?;
     let mut places = Vec::new();
+    let mut elements = Vec::new();
     if let Some(id) = &args.id {
         let at = element_center(&session, id)?;
-        let field = crate::hit::frame_now(&session)?.named(id).map(crate::hit::seen);
-        places.push((id.clone(), at, field));
+        let frame = crate::hit::frame_now(&session)?;
+        places.push((id.clone(), at, frame.named(id).map(crate::hit::seen)));
+        elements = frame.elements().to_vec();
         touch(&mut control, at)?;
         // The field takes the focus on a later turn of the main loop; typed text before that goes nowhere.
         std::thread::sleep(Duration::from_millis(FOCUS_WAIT_MS));
@@ -201,7 +203,7 @@ pub fn type_text(args: &mut Args) -> Result<i32> {
         }
     }
     control.close();
-    crate::hit::note(&py::str(&session["platform"]), places, &[], json!({"text": text}));
+    crate::hit::note(&py::str(&session["platform"]), places, &elements, &[], json!({"text": text}));
     say!(
         "typed {} characters{}{late}",
         text.chars().count(),
@@ -225,7 +227,7 @@ pub fn press(args: &mut Args) -> Result<i32> {
         );
     }
     open(&session)?.call("input.key", json!({"key": key}))?;
-    crate::hit::note(&py::str(&session["platform"]), Vec::new(), &[], json!({"key": key}));
+    crate::hit::note(&py::str(&session["platform"]), Vec::new(), &[], &[], json!({"key": key}));
     say!("pressed {key}");
     Ok(0)
 }

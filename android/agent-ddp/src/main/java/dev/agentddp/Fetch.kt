@@ -137,7 +137,7 @@ internal object Fetch {
         val redactor = NetworkLog.redactor
         return JSONObject().put("url", redactor.url(request.url)).put("method", request.method)
             .put("headers", JSONObject(redactor.headers(request.headers)))
-            .apply { redactor.body(request.body)?.let { put("body", it) } }
+            .apply { redactor.body(request.body, request.body?.size?.toLong())?.let { put("body", it) } }
     }
 
     /** The exception the app's code would get from OkHttp for the same failure. */

@@ -313,6 +313,10 @@ fn join(device: &str) -> Result<i32> {
     let err = marker.with_extension("err");
     let printed = std::fs::read_to_string(&out).unwrap_or_default();
     let warned = std::fs::read_to_string(&err).unwrap_or_default();
+    // Its marker goes first: gone by now, the other files may have been too.
+    if !marker.exists() {
+        fail!(format!("another ddp up --join {device} took its answer"), "not_found", "ddp devices");
+    }
     if !warned.is_empty() {
         eprint!("{warned}");
     }
@@ -1058,7 +1062,7 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
                 "emulator -list-avds lists them; without --base ddp makes and uses its own"
             );
         }
-        make_android_base(base_name, memory, image)?;
+        make_android_base(base_name, image)?;
         remade_quickboot = true;
     } else if let Some(asked_level) = image {
         // Silent when the config cannot be read: only a level ddp has read is refused.
@@ -1653,7 +1657,7 @@ fn image_level_of_config(config: &str) -> Option<u32> {
 
 /// An AVD on the newest installed google_apis image for this machine's CPU, or on the level asked for, cold-booted
 /// once and closed so the emulator saves its quickboot snapshot, which read-only runs then start from.
-fn make_android_base(name: &str, guest_mb: u32, asked_level: Option<u32>) -> Result<()> {
+fn make_android_base(name: &str, asked_level: Option<u32>) -> Result<()> {
     let sdk = std::env::var("ANDROID_HOME").or_else(|_| std::env::var("ANDROID_SDK_ROOT")).map_err(|_| {
         failure("ANDROID_HOME is not set", "sdk_missing", Some("export ANDROID_HOME=<Android SDK folder>"))
     })?;
@@ -1703,7 +1707,7 @@ fn make_android_base(name: &str, guest_mb: u32, asked_level: Option<u32>) -> Res
         fail!(format!("avdmanager failed: {}", String::from_utf8_lossy(&made.stderr).trim()), "command_failed");
     }
     progress!("made the base AVD {name} ({package}), booting it once for its snapshot");
-    match save_quickboot(name, guest_mb) {
+    match save_quickboot(name, ANDROID_GUEST_MB) {
         // The base boots: without the snapshot each up is only slower.
         Err(failed) if failed.code == "snapshot_failed" => crate::warn!("ddp: {}", failed.message),
         other => other?,
@@ -1725,6 +1729,13 @@ fn save_quickboot(name: &str, guest_mb: u32) -> Result<()> {
     wait_until_port_is_free(chosen.number);
     wait_for_exit(&mut emulator.process, Duration::from_secs(60));
     if !has_snapshot(name, QUICKBOOT_SNAPSHOT) {
+        // One that crashed or is still at it says nothing about the next try.
+        if !matches!(emulator.process.try_wait(), Ok(Some(status)) if status.success()) {
+            fail!(
+                format!("the emulator did not end well while it saved the quickboot snapshot of {name}"),
+                "snapshot_failed"
+            );
+        }
         let mark = avd_folder(name).map(|folder| folder.join(NO_QUICKBOOT_MARK)).unwrap_or_default();
         let _ = std::fs::write(&mark, "");
         fail!(

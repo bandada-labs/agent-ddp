@@ -197,7 +197,7 @@ fn start(args: &Args) -> Result<i32> {
     Ok(0)
 }
 
-/// `ddp walk expect <element>`: the element is on screen now (waiting up to 3 s). The replay checks it again.
+/// `ddp walk expect <element>`: the element is on screen now (waiting up to `FIND_WAIT`). The replay checks it again.
 fn expect(args: &Args) -> Result<i32> {
     let Some(file) = open_walk() else {
         fail!("no walk is open", "no_walk", "ddp walk start \"<task>\"");
@@ -233,7 +233,7 @@ fn header_target(header: &Value, args: &Args) -> (String, String, String) {
 }
 
 /// Looks at the screen until `pick` finds something, at most `FIND_WAIT`.
-fn wait_for<T>(target: &(String, String, String), pick: impl Fn(&[Value]) -> Option<T>) -> Result<Option<T>> {
+fn wait_for<T>(target: &(String, String, String), mut pick: impl FnMut(&[Value]) -> Option<T>) -> Result<Option<T>> {
     let started = Instant::now();
     loop {
         let elements = elements_now(target)?;
@@ -396,28 +396,56 @@ struct Found {
     is_one_of_several: bool,
 }
 
+/// A place an action went to, for its step: what was asked, where the touch went, the element seen there, and whether
+/// others on screen had its name too. Only then does a plain `Delete` mean the first of several.
+pub fn place_note(given: &str, at: (f64, f64), seen: Option<Value>, elements: &[Value]) -> Value {
+    let second = seen.as_ref().map(|element| format!("{} [2]", element_key(element)));
+    let is_first_of_several = second.is_some_and(|second| elements.iter().any(|e| element_key(e) == second));
+    let mut note = json!({"given": given, "at": [at.0, at.1], "seen": seen});
+    if is_first_of_several {
+        note["first_of_several"] = json!(true);
+    }
+    note
+}
+
+/// The elements on screen with the id of a walked place's element, else with its label; one with neither is known by
+/// its type and place, on the same platform only.
+fn same_name<'a>(place: &Value, elements: &'a [Value], same_platform: bool) -> Vec<&'a Value> {
+    let seen = &place["seen"];
+    let text = |field: &str| seen[field].as_str().filter(|t| !t.is_empty());
+    let with = |field: &str, text: &str| elements.iter().filter(|e| e[field] == text).collect::<Vec<_>>();
+    if let Some(found) = text("id").map(|id| with("id", id)).filter(|found| !found.is_empty()) {
+        return found;
+    }
+    match text("label") {
+        Some(label) => with("label", label),
+        None if same_platform && text("id").is_none() && seen["key"].is_string() => {
+            elements.iter().filter(|e| element_key(e) == element_key(seen)).collect()
+        }
+        None => Vec::new(),
+    }
+}
+
+/// How many elements of one name an expected `Delete [2]` needs on screen: 2. A plain name needs one.
+fn expected_count(step: &Value) -> usize {
+    let given = py::str(&step["given"]);
+    let is_numbered = step["seen"]["key"] == given.as_str() && step["seen"]["label"] != given.as_str();
+    let number = given.strip_suffix(']').and_then(|name| name.rsplit_once(" [")).and_then(|(_, n)| n.parse().ok());
+    number.filter(|_| is_numbered).unwrap_or(1)
+}
+
 /// The element a walked place points at now: the same id, else the same label; on the same platform the one nearest
 /// to where it was and not much bigger or smaller. A place that was only a point, with nothing seen there, is found
-/// again only on the same platform and screen. On the other platform, where places differ, the one with the walked key
-/// (`Delete [2]`) comes first. None when nothing fits: the replay says the target is gone.
+/// again only on the same platform and screen. On the other platform, where places differ, several with one name are
+/// told apart by the walked number (`Delete [2]`). None when nothing fits: the replay says the target is gone.
 fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<Found> {
     let seen = &place["seen"];
-    let given = py::str(&place["given"]);
-    let text = |field: &str| seen[field].as_str().filter(|t| !t.is_empty());
-    let mut candidates: Vec<&Value> = match (text("id"), text("label")) {
-        (Some(id), _) if elements.iter().any(|e| e["id"] == id) => elements.iter().filter(|e| e["id"] == id).collect(),
-        (_, Some(label)) => elements.iter().filter(|e| e["label"] == label).collect(),
-        _ if seen.is_null() && crate::hit::point(&given).is_none() => elements
-            .iter()
-            .filter(|e| e["label"] == given.as_str() || e["id"] == given.as_str() || element_key(e) == given)
-            .collect(),
-        _ => Vec::new(),
-    };
     let at = place["at"].as_array().map(|a| (crate::py::f(&a[0]), crate::py::f(&a[1])));
     if seen.is_null() {
         // A point with no element under it: the same pixels mean the same place only on the same screen.
         return at.filter(|_| same_platform).map(|at| Found { at, key: None, is_one_of_several: false });
     }
+    let mut candidates = same_name(place, elements, same_platform);
     let [sx, sy, sw, sh] = crate::model::rect(&seen["frame"]);
     if same_platform && sw * sh > 0.0 {
         candidates.retain(|e| {
@@ -428,12 +456,18 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
         let old = (sx + sw / 2.0, sy + sh / 2.0);
         candidates.sort_by(|a, b| distance(a, old).total_cmp(&distance(b, old)));
     }
-    let has_walked_key = |e: &&Value| seen["key"].as_str() == Some(&element_key(e));
-    if !same_platform {
-        candidates.sort_by_key(|e| !has_walked_key(e));
-    }
-    let element = candidates.first()?;
-    let is_one_of_several = !same_platform && candidates.len() > 1 && !has_walked_key(element);
+    let first = *candidates.first()?;
+    let (element, is_one_of_several) = if same_platform {
+        (first, false)
+    } else {
+        let walked_key = element_key(seen);
+        let is_numbered = walked_key.ends_with(']') && seen["label"] != walked_key.as_str();
+        let walked = candidates.iter().find(|e| is_numbered && element_key(e) == walked_key);
+        // A button and the text in it can both have the name: the rest inside the first are one control.
+        let is_one_control = candidates.iter().all(|e| is_within(e, first));
+        let is_first = place["first_of_several"] == true || is_one_control;
+        (walked.copied().unwrap_or(first), walked.is_none() && (is_numbered || !is_first) && candidates.len() > 1)
+    };
     // Where in the element the walk touched: the same share of the element now.
     let [x, y, w, h] = crate::model::rect(&element["frame"]);
     let (share_x, share_y) = match at {
@@ -441,6 +475,12 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
         _ => (0.5, 0.5),
     };
     Some(Found { at: (x + w * share_x, y + h * share_y), key: Some(element_key(element)), is_one_of_several })
+}
+
+/// Whether an element's frame lies in another's, to a point.
+fn is_within(inner: &Value, outer: &Value) -> bool {
+    let ([x, y, w, h], [ox, oy, ow, oh]) = (crate::model::rect(&inner["frame"]), crate::model::rect(&outer["frame"]));
+    x >= ox - 1.0 && y >= oy - 1.0 && x + w <= ox + ow + 1.0 && y + h <= oy + oh + 1.0
 }
 
 fn distance(element: &Value, (x, y): (f64, f64)) -> f64 {
@@ -595,9 +635,20 @@ fn replay(args: &Args) -> Result<i32> {
                 continue;
             }
             let place = json!({"given": step["given"], "seen": step["seen"]});
-            let found = wait_for(&target, |elements| find_again(&place, elements, false))?;
+            let needed = expected_count(step);
+            let found = wait_for(&target, |elements| {
+                (same_name(&place, elements, same_platform).len() >= needed).then_some(())
+            })?;
             results.push(json!({"n": step["n"], "expect": described(&place), "ok": found.is_some()}));
             if found.is_none() {
+                if needed > 1 {
+                    failed = Some(format!(
+                        "step {number}, expect {}: fewer than {needed} on screen after {}s",
+                        described(&place),
+                        FIND_WAIT.as_secs()
+                    ));
+                    break;
+                }
                 failed = Some(format!(
                     "step {number}, expect {}: not on screen after {}s",
                     described(&place),
@@ -614,8 +665,15 @@ fn replay(args: &Args) -> Result<i32> {
         let mut points = Vec::new();
         let mut keys = Vec::new();
         for place in &places {
-            match wait_for(&target, |elements| find_again(place, elements, same_platform))? {
-                Some(Found { is_one_of_several: true, .. }) if by_key => {
+            // Several for a moment can be one screen leaving as the next comes: only what stays so is refused.
+            let mut is_one_of_several = false;
+            let found = wait_for(&target, |elements| {
+                let found = find_again(place, elements, same_platform);
+                is_one_of_several = found.as_ref().is_some_and(|found| found.is_one_of_several);
+                found.filter(|found| !found.is_one_of_several)
+            })?;
+            match found {
+                None if is_one_of_several => {
                     failed = Some(format!(
                         "step {number}, {command} {}: several elements on screen have that name, and the walk does not say which",
                         described(place)
@@ -695,8 +753,12 @@ fn replay(args: &Args) -> Result<i32> {
             argv.extend(["--device".into(), device.clone()]);
         }
         // In device mode the key came from the tree the action looks in. With the library it did not: activate looks
-        // in the accessibility tree by the label, and refuses one that names several there.
-        let found_key = keys.first().cloned().flatten().filter(|_| by_key && mode == "device");
+        // in the accessibility tree by the label, and refuses one that names several there. A scroll's `--in` that was
+        // a ref is the first with that name, as it was then.
+        let found_key = match &command[..] {
+            "scroll" => step["in"].as_str().filter(|_| same_platform && step["in_ref"] == true).map(String::from),
+            _ => keys.first().cloned().flatten().filter(|_| by_key && mode == "device"),
+        };
         FOUND_KEY.with(|key| *key.borrow_mut() = found_key);
         let (code, output, note, failure) = run_nested(argv);
         FOUND_KEY.with(|key| *key.borrow_mut() = None);
