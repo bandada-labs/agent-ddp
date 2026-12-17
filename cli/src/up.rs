@@ -90,6 +90,16 @@ fn machine_lock(name: &str) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// The lock on preparing an AVD, with a line when another up holds it: that one can take half a minute.
+fn avd_lock(avd: &str) -> Option<std::fs::File> {
+    let file = lock_file(&format!("avd-{avd}"))?;
+    if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        progress!("waiting for another ddp up that is making {avd} ready");
+        file.lock().ok()?;
+    }
+    Some(file)
+}
+
 /// The emulators `ddp up` made on this machine, in any folder, kept in the home folder like the leases, so
 /// `ddp devices` gives the same answer from anywhere. `down` and restarts still go through the folder `up` ran in.
 fn machine_file(device: &str) -> Option<PathBuf> {
@@ -1025,7 +1035,7 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     crate::memory::guard(base_name, u64::from(memory), min_free, clean)?;
     // Making a base or a snapshot takes a writable boot, beside which the emulator starts no other: a second up waits
     // here, then finds it made.
-    let preparing = machine_lock(&format!("avd-{base_name}"));
+    let preparing = avd_lock(base_name);
     let mut remade_quickboot = false;
     if !avd_exists(base_name)? {
         // Only ddp's own base is made on first use: a mistyped --base must not cost a new AVD and a boot.
