@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="470" viewBox="0 0 1280 470" role="img" aria-label="ddp 0.7.0 boots lighter devices: an iOS simulator from 2.5 GB to 0.8 GB, an Android emulator from 3.3 GB to 2.4 to 2.8 GB, with the same test results">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="470" viewBox="0 0 1280 470" role="img" aria-label="ddp 0.7.0 boots lighter devices: an iOS simulator from 2.5 GB to 0.8 GB, an Android emulator from 3.8 GB to 3.0 GB, with the same test results">
 <rect width="1280" height="470" rx="20" fill="#26231C"/>
 <circle cx="28" cy="26" r="5" fill="#F4F4F2" fill-opacity="0.18"/>
 <circle cx="46" cy="26" r="5" fill="#F4F4F2" fill-opacity="0.18"/>
@@ -12,11 +12,10 @@
 <rect x="300" y="210" width="172" height="30" rx="8" fill="#F5C22E"/>
 <text x="486" y="231" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" fill="#F5C22E">0.8 GB  <tspan font-weight="700">−66%</tspan></text>
 <text x="40" y="336" font-family="ui-rounded, 'SF Pro Rounded', Nunito, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="20" font-weight="700" fill="#F4F4F2">Android emulator</text>
-<rect x="300" y="288" width="680" height="30" rx="8" fill="#F4F4F2" fill-opacity="0.16"/>
-<text x="994" y="309" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" fill="#F4F4F2" fill-opacity="0.55">3.3 GB before</text>
-<rect x="300" y="330" width="491" height="30" rx="8" fill="#F5C22E"/>
-<rect x="300" y="330" width="584" height="30" rx="8" fill="#F5C22E" fill-opacity="0.45"/>
-<text x="898" y="351" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" fill="#F5C22E">2.4–2.8 GB  <tspan font-weight="700">−0.5 to 0.9 GB</tspan></text>
+<rect x="300" y="288" width="777" height="30" rx="8" fill="#F4F4F2" fill-opacity="0.16"/>
+<text x="1091" y="309" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" fill="#F4F4F2" fill-opacity="0.55">3.8 GB before</text>
+<rect x="300" y="330" width="617" height="30" rx="8" fill="#F5C22E"/>
+<text x="931" y="351" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" fill="#F5C22E">3.0 GB  <tspan font-weight="700">−21%</tspan></text>
 <line x1="40" y1="378" x2="1240" y2="378" stroke="#F4F4F2" stroke-opacity="0.1"/>
 <text x="40" y="410" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" fill="#F4F4F2" xml:space="preserve"><tspan fill="#F5C22E">$</tspan> ddp up --platform ios        <tspan fill-opacity="0.55">173 background services off; 2316 tests, the same results</tspan></text>
 <text x="40" y="436" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" fill="#F4F4F2" xml:space="preserve"><tspan fill="#F5C22E">$</tspan> ddp up --platform android    <tspan fill-opacity="0.55">1792 MB guest with -lowram; 591 tests passed, as before</tspan></text>
