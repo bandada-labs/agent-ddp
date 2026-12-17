@@ -140,8 +140,9 @@ fn start(args: &Args) -> Result<i32> {
     if let Some(old) = read_json(&state_file()) {
         fail!(
             format!(
-                "a video of {} is already recording, since {}",
+                "a video of {} {}, since {}",
                 crate::py::str(&old["device"]),
+                if old["stopped_ms"].is_null() { "is already recording" } else { "was stopped and is not saved yet" },
                 crate::py::str(&old["since"])
             ),
             "already_recording",
@@ -285,7 +286,7 @@ fn stop(args: &Args) -> Result<i32> {
         if !pulled.is_ok_and(|o| o.status.success()) {
             let _ = std::fs::remove_file(state_file());
             fail!(
-                format!("could not copy the video from {device}; it is still there at {remote}"),
+                format!("could not copy the video from {device}; ddp left it there, at {remote}"),
                 "not_found",
                 format!("adb -s {device} pull {remote}")
             );

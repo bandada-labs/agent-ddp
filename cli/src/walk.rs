@@ -28,6 +28,14 @@ const SIZE_RATIO: f64 = 2.5;
 thread_local! {
     static NOTE: RefCell<Option<Value>> = const { RefCell::new(None) };
     static REPLAYING: Cell<bool> = const { Cell::new(false) };
+    /// The key of the element the replay just found in the accessibility tree, while its action runs.
+    static FOUND_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Whether `text` is the key of the one element a replay's running step found: then it names that element, also when
+/// another has the same label.
+pub fn found_by_key(text: &str) -> bool {
+    FOUND_KEY.with(|key| key.borrow().as_deref() == Some(text))
 }
 
 /// What an action did, in the words a replay needs: the places it was given and what was seen there, what changed.
@@ -306,9 +314,11 @@ fn end(args: &Args) -> Result<i32> {
     let _ = std::fs::remove_file(pointer());
     report(&file)?;
     if result == "pass" {
+        let has_toggle = lines(&file)?.iter().any(|line| line["command"] == "toggle");
         say!(
-            "next: ddp walk replay {} (no model, on any device)",
-            file.file_stem().unwrap_or_default().to_string_lossy()
+            "next: ddp walk replay {} (no model, on any device{})",
+            file.file_stem().unwrap_or_default().to_string_lossy(),
+            if has_toggle { " whose app has the library" } else { "" }
         );
     }
     Ok(0)
@@ -382,11 +392,14 @@ fn list() -> Result<i32> {
 struct Found {
     at: (f64, f64),
     key: Option<String>,
+    /// Others on screen fit as well, and nothing says which one the walk meant.
+    is_one_of_several: bool,
 }
 
 /// The element a walked place points at now: the same id, else the same label; on the same platform the one nearest
 /// to where it was and not much bigger or smaller. A place that was only a point, with nothing seen there, is found
-/// again only on the same platform and screen. None when nothing fits: the replay says the target is gone.
+/// again only on the same platform and screen. On the other platform, where places differ, the one with the walked key
+/// (`Delete [2]`) comes first. None when nothing fits: the replay says the target is gone.
 fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<Found> {
     let seen = &place["seen"];
     let given = py::str(&place["given"]);
@@ -403,7 +416,7 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
     let at = place["at"].as_array().map(|a| (crate::py::f(&a[0]), crate::py::f(&a[1])));
     if seen.is_null() {
         // A point with no element under it: the same pixels mean the same place only on the same screen.
-        return at.filter(|_| same_platform).map(|at| Found { at, key: None });
+        return at.filter(|_| same_platform).map(|at| Found { at, key: None, is_one_of_several: false });
     }
     let [sx, sy, sw, sh] = crate::model::rect(&seen["frame"]);
     if same_platform && sw * sh > 0.0 {
@@ -415,14 +428,19 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
         let old = (sx + sw / 2.0, sy + sh / 2.0);
         candidates.sort_by(|a, b| distance(a, old).total_cmp(&distance(b, old)));
     }
+    let has_walked_key = |e: &&Value| seen["key"].as_str() == Some(&element_key(e));
+    if !same_platform {
+        candidates.sort_by_key(|e| !has_walked_key(e));
+    }
     let element = candidates.first()?;
+    let is_one_of_several = !same_platform && candidates.len() > 1 && !has_walked_key(element);
     // Where in the element the walk touched: the same share of the element now.
     let [x, y, w, h] = crate::model::rect(&element["frame"]);
     let (share_x, share_y) = match at {
         Some((ax, ay)) if sw > 0.0 && sh > 0.0 => (((ax - sx) / sw).clamp(0.0, 1.0), ((ay - sy) / sh).clamp(0.0, 1.0)),
         _ => (0.5, 0.5),
     };
-    Some(Found { at: (x + w * share_x, y + h * share_y), key: Some(element_key(element)) })
+    Some(Found { at: (x + w * share_x, y + h * share_y), key: Some(element_key(element)), is_one_of_several })
 }
 
 fn distance(element: &Value, (x, y): (f64, f64)) -> f64 {
@@ -552,6 +570,13 @@ fn replay(args: &Args) -> Result<i32> {
     let (mode, platform, device) = target.clone();
     let same_platform = platform == py::str(&header["platform"]);
     let steps: Vec<&Value> = all.iter().filter(|l| l["type"] == "step" || l["type"] == "expect").collect();
+    if mode == "device" && steps.iter().any(|step| step["command"] == "toggle") {
+        fail!(
+            format!("{name} has a toggle, and only the app's library says whether a switch is on"),
+            "no_library",
+            format!("ddp connect {device} --app {}, then ddp walk replay {name}", py::str(&header["app"]))
+        );
+    }
     let started = Instant::now();
     let mut results: Vec<Value> = Vec::new();
     let mut failed: Option<String> = None;
@@ -584,11 +609,20 @@ fn replay(args: &Args) -> Result<i32> {
         }
         let command = py::str(&step["command"]);
         let places: Vec<Value> = step["places"].as_array().cloned().unwrap_or_default();
+        // These act on an element, not on a point of the screen.
+        let by_key = ["toggle", "activate", "pinch"].contains(&&command[..]);
         let mut points = Vec::new();
         let mut keys = Vec::new();
         for place in &places {
             match wait_for(&target, |elements| find_again(place, elements, same_platform))? {
-                Some(Found { at: (x, y), key }) => {
+                Some(Found { is_one_of_several: true, .. }) if by_key => {
+                    failed = Some(format!(
+                        "step {number}, {command} {}: several elements on screen have that name, and the walk does not say which",
+                        described(place)
+                    ));
+                    break;
+                }
+                Some(Found { at: (x, y), key, .. }) => {
                     points.push(format!("{x:.1},{y:.1}"));
                     keys.push(key);
                 }
@@ -660,7 +694,12 @@ fn replay(args: &Args) -> Result<i32> {
         if mode == "device" {
             argv.extend(["--device".into(), device.clone()]);
         }
+        // In device mode the key came from the tree the action looks in. With the library it did not: activate looks
+        // in the accessibility tree by the label, and refuses one that names several there.
+        let found_key = keys.first().cloned().flatten().filter(|_| by_key && mode == "device");
+        FOUND_KEY.with(|key| *key.borrow_mut() = found_key);
         let (code, output, note, failure) = run_nested(argv);
+        FOUND_KEY.with(|key| *key.borrow_mut() = None);
         let appeared: Vec<Value> = note.as_ref().and_then(|n| n["appeared"].as_array().cloned()).unwrap_or_default();
         results.push(
             json!({"n": step["n"], "command": command, "ok": code == 0, "line": output.trim(), "appeared": appeared}),

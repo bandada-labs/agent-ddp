@@ -141,6 +141,25 @@ class UrlConnectionTest {
         assertEquals("""{"secret":"[redacted]",""", shown("""{"secret":12345,"""))
         assertEquals("""{"say":"the token: x","n":1""", shown("""{"say":"the token: x","n":1"""))
         assertEquals("not json: token", shown("not json: token"))
+        assertEquals("""{"a":[1,-2.5e3,true,null],"b":tr""", shown("""{"a":[1,-2.5e3,true,null],"b":tr"""))
+        // A mark or a prefix before the JSON.
+        assertEquals("""{"token":"[redacted]",""", shown("\uFEFF{\"token\":\"s\","))
+        assertEquals("""{"token":"[redacted]",""", shown(")]}',\n{\"token\":\"s\","))
+        assertEquals("""{"token":"[redacted]"}""", shown("\uFEFF{\"token\":\"s\"}"))
+        // Where it stops being JSON the rest is masked whole.
+        for (broken in listOf(
+            """{"note":"5" tall","token":"SECRET"}""", """{"password":"ab"SECRET","x":1""", """{"a":1,'token':'SECRET',"b":""",
+            """{"a":1,token:"SECRET","b":""", """{"a":"x\""", """{"a":1 SECRET""", """{"token":SECRET SECRET,"b":[""",
+        )) {
+            val masked = shown(broken)!!
+            assertFalse("$broken became $masked", masked.contains("SECRET"))
+        }
+    }
+
+    @Test
+    fun aBodyCutShortSaysSoWhenItsMaskMakesItFit() {
+        val body = """{"token":"${"s".repeat(600)}","x":"${"y".repeat(20_000)}""".toByteArray().copyOf(Redactor.BODY_LIMIT + 1)
+        assertTrue(Redactor(emptyList()).body(body)!!.endsWith("... [cut at 16 KB]"))
     }
 
     @Test

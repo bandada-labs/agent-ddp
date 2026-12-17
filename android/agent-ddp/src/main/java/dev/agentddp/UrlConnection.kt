@@ -143,16 +143,18 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
     private val sentBody = KeptBytes()
     private var listed = false
     private var entry: String? = null
-    private var isBodyRead = false
+    private val readBody = KeptBytes()
     private val streams = IdentityHashMap<Any, Any>()
 
     /** A call that may send the request and reads no answer: `connect`, opening the request body. */
     fun <T> sending(call: () -> T): T {
-        starting()
+        val isFirst = starting()
         return try {
             call()
         } catch (misuse: ProtocolException) {
-            // The call was wrong (a body on a GET), the request was not sent: the app may still send it.
+            // The call was wrong (a body on a GET), the request was not sent: the app may still send it, with more
+            // headers.
+            if (isFirst) synchronized(this) { startedAt = 0L }
             throw misuse
         } catch (error: IOException) {
             failed(error)
@@ -180,13 +182,14 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
         streams.getOrPut(stream) { CountedOutput(stream, sentBody) } as OutputStream
 
     @Synchronized fun received(stream: InputStream): InputStream =
-        streams.getOrPut(stream) { CountedInput(stream, ::bodyRead) } as InputStream
+        streams.getOrPut(stream) { CountedInput(stream, readBody, ::bodyRead) } as InputStream
 
-    /** The request's headers can be read only until it is sent. */
-    @Synchronized private fun starting() {
-        if (startedAt != 0L) return
+    /** The request's headers can be read only until it is sent. True for the first call that may send it. */
+    @Synchronized private fun starting(): Boolean {
+        if (startedAt != 0L) return false
         startedAt = System.currentTimeMillis()
         requestHeaders = runCatching { connection.requestProperties.mapValues { it.value.joinToString() } }.getOrDefault(emptyMap())
+        return true
     }
 
     @Synchronized private fun answeredOrFailed(thrown: IOException?) {
@@ -213,13 +216,11 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
     }
 
     /**
-     * The size only for a body read to its end: a stream closed early says nothing about the rest. Once: Android gives
-     * a new stream at each `getInputStream`, and a second one starts where the first ended.
+     * The size only for a body read to its end: a stream closed early says nothing about the rest. The bytes of every
+     * stream together: Android gives a new one at each `getInputStream`, which starts where the one before ended.
      */
-    @Synchronized private fun bodyRead(body: KeptBytes, toTheEnd: Boolean) {
-        if (isBodyRead) return
-        isBodyRead = true
-        entry?.let { NetworkLog.amend(it, body.bytes(), body.count.takeIf { toTheEnd }) }
+    @Synchronized private fun bodyRead(toTheEnd: Boolean) {
+        entry?.let { NetworkLog.amend(it, readBody.bytes(), readBody.count.takeIf { toTheEnd }) }
     }
 }
 
@@ -256,8 +257,7 @@ private class CountedOutput(stream: OutputStream, private val body: KeptBytes) :
  * The response body as the app reads it. It tells once: at the end of the body, or at a close after as much went by as
  * ddp keeps. A body closed before either is not kept: its start alone would read as the whole of it.
  */
-private class CountedInput(stream: InputStream, private val bodyRead: (KeptBytes, Boolean) -> Unit) : FilterInputStream(stream) {
-    private val body = KeptBytes()
+private class CountedInput(stream: InputStream, private val body: KeptBytes, private val bodyRead: (Boolean) -> Unit) : FilterInputStream(stream) {
     private var told = false
 
     override fun read(): Int {
@@ -300,6 +300,6 @@ private class CountedInput(stream: InputStream, private val bodyRead: (KeptBytes
     private fun tell(toTheEnd: Boolean) {
         if (told) return
         told = true
-        bodyRead(body, toTheEnd)
+        bodyRead(toTheEnd)
     }
 }

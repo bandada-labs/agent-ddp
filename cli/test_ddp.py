@@ -1262,6 +1262,21 @@ with tempfile.TemporaryDirectory() as directory:
     app.runner = []
     ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
     assert [(method, params["frame"]) for method, params in app.runner] == [("input.activate", [0, 400, 100, 50])], app.runner
+    # Walked on the other platform: the same name is the same element; a name nothing here has is not guessed at.
+    second_walk = Path(directory, ".ddp", "walks", "press-the-second.jsonl")
+    header, step, *rest = [json.loads(line) for line in second_walk.read_text().splitlines()]
+    header["platform"] = "ios"
+    for walked_key, pressed, code in (("Delete [2]", [[0, 400, 100, 50]], 0), ("Delete [7]", [], 1)):
+        step["places"][0]["seen"]["key"] = walked_key
+        second_walk.write_text("".join(json.dumps(line) + "\n" for line in (header, step, *rest)))
+        app.runner = []
+        elsewhere = ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
+        assert elsewhere.returncode == code and [params["frame"] for _, params in app.runner] == pressed, \
+            elsewhere.stdout + elsewhere.stderr + str(app.runner)
+    assert "several elements on screen have that name" in elsewhere.stdout, elsewhere.stdout
+    # Only the library says whether a switch is on: a walk with a toggle is refused without it, before any step.
+    no_switch = ddp_in(directory, "walk", "replay", "switch-it-on", "--device", "runner-fake", env=host)
+    assert no_switch.returncode == 1 and "switch-it-on has a toggle" in no_switch.stderr and app.runner == [], no_switch.stdout + no_switch.stderr
     app.runner = [("input.tap", {"x": 50, "y": 425})] * 2
     # A label two elements share names neither: no guess, the refs to pick from.
     either = ddp_in(directory, "tap", "Delete", "--device", "runner-fake", env=host)

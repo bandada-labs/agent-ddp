@@ -1142,10 +1142,13 @@ fn run_tests_on(
     if plan.rerun_failed && done.run.stopped.is_none() {
         rerun_failed(&adb_program, device, runner, plan, &mut done.run)?;
     }
-    if let (Some(first), None) = (done.run.not_run.first(), &done.run.stopped) {
+    if let Some(first) = done.run.not_run.first() {
         let count = done.run.not_run.len();
-        done.run.stopped =
-            Some((format!("{count} of the tests named to the runner did not run, {first} the first"), None));
+        let not_run = format!("{count} of the tests named to the runner did not run, {first} the first");
+        match &mut done.run.stopped {
+            Some((why, _)) => why.push_str(&format!(" Before that, {not_run}.")),
+            stopped => *stopped = Some((not_run, None)),
+        }
     }
     done.seconds = since(started);
     Ok(done)

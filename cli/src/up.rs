@@ -79,7 +79,8 @@ fn lock_file(name: &str) -> Option<std::fs::File> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let folder = PathBuf::from(home).join(".ddp").join("locks");
     std::fs::create_dir_all(&folder).ok()?;
-    std::fs::OpenOptions::new().create(true).append(true).open(folder.join(format!("{name}.lock"))).ok()
+    // Read too: Windows does not lock a file opened only to append.
+    std::fs::OpenOptions::new().create(true).read(true).append(true).open(folder.join(format!("{name}.lock"))).ok()
 }
 
 /// A lock every ddp on this machine waits for, let go when it is dropped or the process ends. None when it cannot be
@@ -278,6 +279,9 @@ fn join(device: &str) -> Result<i32> {
                     break code;
                 }
             }
+            None if !marker.exists() => {
+                fail!(format!("another ddp up --join {device} took its answer"), "not_found", "ddp devices")
+            }
             None if runs == Some(false) => {
                 let said = last_words(&marker.with_extension("err"));
                 let said = if said.is_empty() { said } else { format!(" It said:{said}") };
@@ -326,6 +330,8 @@ fn process_runs(pid: u64) -> Option<bool> {
         return None;
     }
     if cfg!(target_os = "linux") {
+        // No /proc: no answer, rather than every process gone.
+        Path::new("/proc/self/stat").exists().then_some(())?;
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return Some(false) };
         // "pid (name) state ...": the name may hold spaces and parentheses.
         return Some(!stat.rsplit(')').next().unwrap_or_default().trim_start().starts_with('Z'));
@@ -1097,16 +1103,23 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
         }
     }
     // ddp's own base boots from its quickboot snapshot when no renderer is asked for. Gone (an up removed one the
-    // emulator turned down), it is saved again.
-    let quickboots = base_name == ANDROID_BASE && gpu.is_none() && !cold;
-    if quickboots
+    // emulator turned down), it is saved again, at the default guest size only: an up with another --memory boots cold
+    // and leaves it to the others.
+    let quickboots = base_name == ANDROID_BASE && gpu.is_none() && !cold && memory == ANDROID_GUEST_MB;
+    let can_save = quickboots
         && !remade_quickboot
-        && avd_folder(base_name).is_some_and(|folder| folder.is_dir())
         && !has_snapshot(base_name, QUICKBOOT_SNAPSHOT)
-        && avd_runs(base_name) == Some(false)
-    {
-        if let Err(not_made) = save_quickboot(base_name, memory) {
-            crate::warn!("ddp: no quickboot snapshot of {base_name}, so a cold boot: {}", not_made.message);
+        && avd_folder(base_name).is_some_and(|folder| folder.is_dir() && !folder.join(NO_QUICKBOOT_MARK).exists());
+    if can_save {
+        let not_made = match avd_runs(base_name) {
+            Some(false) => save_quickboot(base_name, memory).err().map(|failed| failed.message),
+            Some(true) => {
+                Some(format!("another emulator of {base_name} is running, and only a boot with it to itself saves one"))
+            }
+            None => None,
+        };
+        if let Some(why) = not_made {
+            crate::warn!("ddp: no quickboot snapshot of {base_name}, so a cold boot: {why}");
         }
     }
     drop(preparing);
@@ -1684,8 +1697,17 @@ fn make_android_base(name: &str, guest_mb: u32, asked_level: Option<u32>) -> Res
         fail!(format!("avdmanager failed: {}", String::from_utf8_lossy(&made.stderr).trim()), "command_failed");
     }
     progress!("made the base AVD {name} ({package}), booting it once for its snapshot");
-    save_quickboot(name, guest_mb)
+    match save_quickboot(name, guest_mb) {
+        // The base boots: without the snapshot each up is only slower.
+        Err(failed) if failed.code == "snapshot_failed" => crate::warn!("ddp: {}", failed.message),
+        other => other?,
+    }
+    Ok(())
 }
+
+/// In an AVD's folder: the emulator saved no quickboot snapshot when asked, so ddp does not spend a boot on it at
+/// every up.
+const NO_QUICKBOOT_MARK: &str = "ddp-no-quickboot";
 
 /// Boots the base once, writable, and closes it: the emulator saves its quickboot snapshot while it exits.
 fn save_quickboot(name: &str, guest_mb: u32) -> Result<()> {
@@ -1696,6 +1718,14 @@ fn save_quickboot(name: &str, guest_mb: u32) -> Result<()> {
     capture(&adb_path()?, &["-s", &serial, "emu", "kill"]);
     wait_until_port_is_free(chosen.number);
     wait_for_exit(&mut emulator.process, Duration::from_secs(60));
+    if !has_snapshot(name, QUICKBOOT_SNAPSHOT) {
+        let mark = avd_folder(name).map(|folder| folder.join(NO_QUICKBOOT_MARK)).unwrap_or_default();
+        let _ = std::fs::write(&mark, "");
+        fail!(
+            format!("the emulator saved no quickboot snapshot of {name} on exit, so its boots stay cold; ddp tries again once {} is removed", mark.display()),
+            "snapshot_failed"
+        );
+    }
     Ok(())
 }
 
@@ -1735,7 +1765,9 @@ pub fn avd_folder(name: &str) -> Option<PathBuf> {
 }
 
 fn has_snapshot(base: &str, name: &str) -> bool {
-    avd_folder(base).is_some_and(|folder| folder.join("snapshots").join(name).join("ram.bin").exists())
+    let folder = avd_folder(base).map(|folder| folder.join("snapshots").join(name));
+    // ram.img is how the emulator keeps it when it maps the RAM from the file.
+    folder.is_some_and(|folder| ["ram.bin", "ram.img"].iter().any(|ram| folder.join(ram).exists()))
 }
 
 /// How long the base runs after its boot before the snapshot is taken, so the launcher's first work is in it.
@@ -1784,7 +1816,10 @@ fn ready_file_backed_base(
         copy_avd_config(base, renderer_base)?;
     } else if !avd_folder(renderer_base).is_some_and(|folder| folder.join(RENDERER_BASE_MARK).exists()) {
         // Booted writable and saved over on exit: never an AVD somebody else made under that name.
-        fail!(format!("an AVD named {renderer_base} exists and ddp did not make it"), "unknown_base");
+        fail!(
+            format!("the AVD {renderer_base} has no mark of ddp's (a ddp before 0.7.0-beta.16 left none); if it is ddp's, avdmanager delete avd -n {renderer_base}, and the next up makes it again"),
+            "unknown_base"
+        );
     }
     let (level, base_level) = (avd_image_level(renderer_base), avd_image_level(base));
     if let (Some(level), Some(base_level)) = (level, base_level) {
@@ -1934,18 +1969,26 @@ pub fn capture_within(program: &str, args: &[&str], patience: Duration) -> Optio
     })
 }
 
+/// A process's command line. None where nothing can say.
+fn command_line(pid: u64) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        return Some(String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?).replace('\0', " "));
+    }
+    let listed = capture("ps", &["-ww", "-p", &pid.to_string(), "-o", "args="]);
+    (listed.code == 0).then_some(listed.stdout)
+}
+
 /// Whether the emulator process `up` started still runs: its pid, with its own port on the command line, so a pid
 /// the system gave to another process later does not count. None where there is no `ps` to ask (Windows) or the
 /// device entry has no pid (made by an older ddp).
 fn emulator_runs(device: &Value) -> Option<bool> {
     let pid = device["pid"].as_u64()?;
     let port = py::str(&device["device"]).strip_prefix("emulator-")?.to_string();
-    if cfg!(windows) {
-        return None;
+    if process_runs(pid)? {
+        Some(command_line(pid)?.contains(&format!("-port {port}")))
+    } else {
+        Some(false)
     }
-    let listed = capture("ps", &["-ww", "-p", &pid.to_string(), "-o", "args="]);
-    let zombie = capture("ps", &["-p", &pid.to_string(), "-o", "stat="]).stdout.trim_start().starts_with('Z');
-    Some(listed.stdout.contains(&format!("-port {port}")) && !zombie)
 }
 
 /// The images an emulator holds open in its own temp folder (`android-<user>/`, nothing else named android-*): the overlays of a read-only

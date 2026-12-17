@@ -91,7 +91,7 @@ class AgentDdpInterceptor : Interceptor {
         val peeked = response.peekBody(Redactor.BODY_LIMIT + 1L).bytes()
         NetworkLog.add(sent.method, sent.url, sent.headers, sent.body, response.code,
             response.headers.toMultimap().mapValues { it.value.joinToString() }, peeked,
-            response.body?.contentLength()?.takeIf { it >= 0 } ?: peeked.size.toLong(), null,
+            response.body?.contentLength()?.takeIf { it >= 0 } ?: peeked.size.toLong().takeIf { it <= Redactor.BODY_LIMIT }, null,
             startedAt, System.currentTimeMillis() - startedAt, CallTiming.take(chain.call()))
         return response
     }
@@ -215,6 +215,11 @@ internal class Redactor(private val values: List<String>) {
     companion object {
         const val BODY_LIMIT = 16 * 1024
         const val MASK = "[redacted]"
+        private const val UNREADABLE = "[redacted from here: not valid JSON]"
+        /** What servers put before JSON: a byte order mark, or a prefix that keeps a script tag from running it. */
+        private val beforeJson = Regex("""^[\uFEFF\s]*(?:\)\]\}',?|while\s*\(1\);|for\s*\(;;\);)?\s*(?=[{\[])""")
+        /** What JSON has outside its strings. A literal cut by the end of the text counts. */
+        private val literals = Regex("""[{}\[\],:\s]+|-?[0-9][0-9.eE+-]*(?![\w'"])|(?:true|false|null)(?![\w'"])|(?:-|t|tr|tru|f|fa|fal|fals|n|nu|nul)$""")
         private val secretName = Regex("secret|token|key|password|attest|authorization|cookie", RegexOption.IGNORE_CASE)
         fun isSecret(name: String) = secretName.containsMatchIn(name)
     }
@@ -236,39 +241,54 @@ internal class Redactor(private val values: List<String>) {
     fun body(bytes: ByteArray?): String? {
         if (bytes == null || bytes.isEmpty()) return null
         val decoded = bytes.toString(Charsets.UTF_8)
+        val isCut = bytes.size > BODY_LIMIT
         // The cut can fall inside a character.
-        val string = if (bytes.size > BODY_LIMIT) decoded.trimEnd('�') else decoded
+        val string = if (isCut) decoded.trimEnd('�') else decoded
         if (string.contains('�')) return "<${bytes.size} bytes, not text>"
-        val json = runCatching { JSONTokener(string).nextValue() }.getOrNull()
+        val start = beforeJson.find(string)?.range?.last?.plus(1) ?: 0
+        val json = runCatching { JSONTokener(string.substring(start)).nextValue() }.getOrNull()
         val cleaned = when {
             json is JSONObject || json is JSONArray -> redactJson(json).toString()
             // Cut, or not quite JSON: it does not parse, and its secrets are still not to be shown.
-            string.trimStart().firstOrNull().let { it == '{' || it == '[' } -> redactJsonText(string)
+            string.getOrNull(start).let { it == '{' || it == '[' } -> redactJsonText(string.substring(start))
             else -> string
         }
-        return cut(text(cleaned))
+        return cut(text(cleaned), isCut)
     }
 
-    /** JSON text that does not parse, with the value after each secret name masked, up to where the text ends. */
+    /**
+     * JSON text that does not parse, with the value after each secret name masked, up to where the text ends. Where it
+     * stops being JSON (a quote too many, a name without quotes) nothing says any more what is a name and what a
+     * value, so the rest is masked whole.
+     */
     private fun redactJsonText(json: String): String {
         val result = StringBuilder()
         var at = 0
         while (at < json.length) {
             if (json[at] != '"') {
-                result.append(json[at++])
+                val literal = literals.matchAt(json, at)?.value ?: return result.append(UNREADABLE).toString()
+                result.append(literal)
+                at += literal.length
                 continue
             }
             val nameEnd = endOfString(json, at)
-            result.append(json, at, nameEnd)
             val colon = skipSpace(json, nameEnd)
             val name = json.substring(at + 1, nameEnd).let { raw -> runCatching { JSONTokener("\"$raw").nextValue() as String }.getOrDefault(raw) }
-            at = nameEnd
-            if (json.getOrNull(colon) != ':' || !isSecret(name)) continue
-            result.append(json, nameEnd, colon + 1).append('"').append(MASK).append('"')
-            at = endOfValue(json, skipSpace(json, colon + 1))
+            if (json.getOrNull(colon) == ':' && isSecret(name)) {
+                result.append(json, at, nameEnd).append(json, nameEnd, colon + 1).append('"').append(MASK).append('"')
+                at = endOfValue(json, skipSpace(json, colon + 1))
+            } else {
+                // A string that the next character does not end as JSON would: its quote was inside a value.
+                if (!endsWell(json, nameEnd, ":,}]")) return result.append(UNREADABLE).toString()
+                result.append(json, at, nameEnd)
+                at = nameEnd
+            }
+            if (!endsWell(json, at, ":,}]")) return result.append(UNREADABLE).toString()
         }
         return result.toString()
     }
+
+    private fun endsWell(json: String, from: Int, next: String): Boolean = json.getOrNull(skipSpace(json, from)).let { it == null || it in next }
 
     private fun skipSpace(json: String, from: Int): Int = (from until json.length).firstOrNull { !json[it].isWhitespace() } ?: json.length
 
@@ -310,7 +330,8 @@ internal class Redactor(private val values: List<String>) {
         else -> value
     }
 
-    private fun cut(text: String) = if (text.length <= BODY_LIMIT) text else text.take(BODY_LIMIT) + "... [cut at 16 KB]"
+    private fun cut(text: String, isCut: Boolean) =
+        if (text.length <= BODY_LIMIT && !isCut) text else text.take(BODY_LIMIT) + "... [cut at 16 KB]"
 }
 
 /**
