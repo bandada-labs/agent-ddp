@@ -94,9 +94,15 @@ fn machine_lock(name: &str) -> Option<std::fs::File> {
 /// The lock on preparing an AVD, with a line when another up holds it: that one can take half a minute.
 fn avd_lock(avd: &str) -> Option<std::fs::File> {
     let file = lock_file(&format!("avd-{avd}"))?;
-    if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-        progress!("waiting for another ddp up that is making {avd} ready");
-        file.lock().ok()?;
+    let started = Instant::now();
+    while matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        // Most ups hold it for a moment only, to look.
+        if started.elapsed() > Duration::from_secs(1) {
+            progress!("waiting for another ddp up that is making {avd} ready");
+            file.lock().ok()?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Some(file)
 }
