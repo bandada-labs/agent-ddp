@@ -88,6 +88,24 @@ check("the refused activate pressed nothing", f"Last action: {before}", f"Last a
 status, out = ddp("activate", "100,200")
 check("activate a point is refused", "code bad_value", f"code {code_of(out)}", code_of(out) == "bad_value")
 
+# --action: the app's own by label, and a slider's steps.
+relaunch()
+for name, key, action, expected in [
+    ("an own action", "actionsRow", "Rename", "rename"),
+    ("another own action, in another case", "actionsRow", "delete", "delete"),
+    ("increment", "volume", "increment", "volume 6"),
+    ("decrement", "volume", "decrement", "volume 5"),
+]:
+    status, out = ddp("activate", key, "--action", action)
+    got = settled(expected)
+    check(f"activate --action, {name}", f"exit 0, Last action: {expected}", f"exit {status}, {got}: {out.strip()[:300]}",
+          status == 0 and got == expected)
+for key, action, listed in [("actionsRow", "increment", "Rename"), ("actionsRow", "Nope", "Delete"), ("volume", "Rename", "increment")]:
+    status, out = ddp("activate", key, "--action", action)
+    check(f"activate {key} --action {action} is refused", f"code no_action, listing {listed}",
+          f"exit {status}: {out.strip()[:300]}", status != 0 and code_of(out) == "no_action" and listed in out)
+check("the refused actions did nothing", "Last action: volume 5", last_action(), last_action() == "volume 5")
+
 # With the library: ddp connects to the app, activate still goes through the platform's accessibility.
 relaunch()
 status, out = ddp("connect", udid, "--app", APP, "--platform", "ios", device=False)
@@ -97,6 +115,10 @@ check("activate with the library answers", "exit 0", f"exit {status}: {out.strip
 got = settled("accessibility", device=False)
 check("activate with the library ran its action", "Last action: accessibility", f"Last action: {got}",
       got == "accessibility")
+status, out = ddp("activate", "actionsRow", "--action", "Rename", device=False)
+got = settled("rename", device=False)
+check("activate --action with the library", "exit 0, Last action: rename", f"exit {status}, {got}: {out.strip()[:300]}",
+      status == 0 and got == "rename")
 ddp("disconnect", device=False)
 
 print(f"RESULT {'FAIL' if failed else 'PASS'}" + (f" ({len(failed)} failed: {', '.join(failed)})" if failed else ""))

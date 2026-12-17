@@ -374,18 +374,7 @@ impl Screen {
                 if let Some(asked) = action.as_deref().filter(|_| answer["action"] != true) {
                     let has: Vec<&str> =
                         answer["actions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    let (listed, next) = match has.first() {
-                        None => ("no action at all".to_string(), "ddp tree".to_string()),
-                        Some(first) => (
-                            format!("it has {}", has.join(", ")),
-                            format!("ddp activate '{}' --action '{first}'", element_key(element)),
-                        ),
-                    };
-                    fail!(
-                        format!("{name} has no accessibility action '{asked}': {listed}; nothing was pressed"),
-                        "no_action",
-                        next
-                    );
+                    return Err(lacks_action(&name, element, asked, &has));
                 }
                 if answer["action"] != true {
                     // A disabled element has no click action either, and a tap on it would be refused too.
@@ -487,13 +476,13 @@ fn ios_act(simulator: &mut Simulator, action: &Action) -> Result<()> {
             press_key(simulator, usage)?;
         }
         // No touch, so nothing for the HID service to deliver.
-        Action::Activate { element, .. } => return ios_press(simulator, element),
+        Action::Activate { element, action } => return ios_press(simulator, element, action.as_deref()),
     }
     simulator.delivered()
 }
 
 /// VoiceOver presses a disabled element too, and UIKit and SwiftUI then do nothing: refused before, as on Android.
-fn ios_press(simulator: &mut Simulator, element: &Value) -> Result<()> {
+fn ios_press(simulator: &mut Simulator, element: &Value, action: Option<&str>) -> Result<()> {
     let name = format!("'{}'", display(element));
     if element["enabled"] == false {
         fail!(
@@ -502,13 +491,48 @@ fn ios_press(simulator: &mut Simulator, element: &Value) -> Result<()> {
             "ddp tree: it is disabled, wait until the app enables it"
         );
     }
-    match simulator.press(element)? {
+    let done = match action {
+        None => simulator.press(element)?,
+        Some(asked) => match simulator.act(element, asked)? {
+            Some(Err(has)) => return Err(lacks_action(&name, element, asked, &has)),
+            Some(Ok(done)) => Some(done),
+            None => None,
+        },
+    };
+    match done {
         Some(true) => Ok(()),
         Some(false) => {
-            fail!(format!("{name} refused its accessibility action: nothing was pressed"), "refused", "ddp tree")
+            let which = action.map(|asked| format!("action '{asked}'")).unwrap_or("accessibility action".into());
+            fail!(format!("{name} refused its {which}: nothing was pressed"), "refused", "ddp tree")
         }
         None => fail!(format!("{name} went away before the press: nothing was pressed"), "unknown_element", "ddp tree"),
     }
+}
+
+/// The action a name means: the first with that name, else the only one that differs in case alone, as on Android.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn named_action(names: &[&str], asked: &str) -> Option<usize> {
+    names.iter().position(|name| *name == asked).or_else(|| {
+        let lower = asked.to_lowercase();
+        let mut fitting = (0..names.len()).filter(|at| names[*at].to_lowercase() == lower);
+        fitting.next().filter(|_| fitting.next().is_none())
+    })
+}
+
+fn lacks_action(name: &str, element: &Value, asked: &str, has: &[impl AsRef<str>]) -> crate::state::Failure {
+    let has: Vec<&str> = has.iter().map(AsRef::as_ref).collect();
+    let (listed, next) = match has.first() {
+        None => ("no other action".to_string(), "ddp tree".to_string()),
+        Some(first) => (
+            format!("it has {}", has.join(", ")),
+            format!("ddp activate '{}' --action '{first}'", element_key(element)),
+        ),
+    };
+    failure(
+        format!("{name} has no accessibility action '{asked}': {listed}; nothing was pressed"),
+        "no_action",
+        Some(&next),
+    )
 }
 
 fn press_key(simulator: &mut Simulator, usage: u64) -> Result<()> {
@@ -1306,13 +1330,6 @@ pub fn activate(args: &Args) -> Result<i32> {
     }
     // `activate` alone is the click, as it always was: no name sent, so an older runner answers the same.
     let asked_action = args.action.clone().filter(|action| action != "activate");
-    if asked_action.is_some() && crate::device::target(args)?.0 == "ios" {
-        fail!(
-            "--action is not checked on an iOS simulator yet: only the default press is",
-            "not_supported",
-            format!("ddp activate '{text}'")
-        );
-    }
     // With the library an id is often a Compose testTag, which the accessibility tree lacks unless the app sets
     // testTagsAsResourceId: the element is found in the library's tree and looked for by its label.
     let verb = match &asked_action {
@@ -1792,12 +1809,25 @@ mod mac_only {
         pub fn press(&mut self, _: &Value) -> Result<Option<bool>> {
             unreachable!()
         }
+        pub fn act(&mut self, _: &Value, _: &str) -> Result<Option<std::result::Result<bool, Vec<String>>>> {
+            unreachable!()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_action_is_named_exactly_or_by_the_only_other_case() {
+        let names = ["increment", "Delete", "Delete", "Move Up", "move up"];
+        assert_eq!(named_action(&names, "Delete"), Some(1));
+        assert_eq!(named_action(&names, "Increment"), Some(0));
+        assert_eq!(named_action(&names, "move up"), Some(4));
+        assert_eq!(named_action(&names, "MOVE UP"), None);
+        assert_eq!(named_action(&names, "Rename"), None);
+    }
 
     #[test]
     fn a_device_tree_indents_by_the_parents_it_lists() {

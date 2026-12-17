@@ -191,6 +191,7 @@ struct ContentView: View {
     @State private var isSelected = false
     @State private var name = ""
     @State private var lastAction = "none"
+    @State private var volume = 5.0
     @State private var isFlashing = false
 
     var body: some View {
@@ -347,6 +348,15 @@ struct ContentView: View {
                     .accessibilityIdentifier("trapAccessibilityOnly")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { lastAction = "accessibility" }
+                // Actions only a screen reader offers: the app's own two, by label (`ddp activate --action Rename`).
+                Text("Row with actions")
+                    .accessibilityIdentifier("actionsRow")
+                    .accessibilityAction(named: "Rename") { lastAction = "rename" }
+                    .accessibilityAction(named: "Delete") { lastAction = "delete" }
+                // A slider VoiceOver moves a step at a time (`ddp activate Volume --action increment`).
+                Slider(value: $volume, in: 0...10, step: 1) { Text("Volume") }
+                    .accessibilityIdentifier("volume")
+                    .onChange(of: volume) { lastAction = "volume \(Int(volume))" }
                 Text("Last action: \(lastAction)")
                 // For `Input` typing: Enter submits and shows the text as the last action.
                 TextField("Name", text: $name)

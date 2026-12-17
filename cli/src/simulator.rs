@@ -37,6 +37,14 @@ const READ_ATTRIBUTES: u64 = 5;
 /// `AXPMacPlatformElement.accessibilityPerformPress` sends (probes/ios-activate, Xcode 26 on the Mac runner).
 const PERFORM_ACTION: u64 = 7;
 const PRESS: u64 = 5;
+/// The other actions, each done for real on the sample by probes/ios-activate/actions_live.swift (iOS 27.0).
+const DECREMENT: u64 = 1;
+const INCREMENT: u64 = 3;
+/// One of the app's own, named by the entry of `CUSTOM_ACTIONS` it came from, sent back as the parameters.
+const CUSTOM: u64 = 4;
+/// The app's own actions (`accessibilityCustomActions`): a list of name and identifier. No answer for an element
+/// with none.
+const CUSTOM_ACTIONS: u64 = 13;
 /// frame, role, isRemoteElement, label, identifier, value, isEnabled, traits, window, children. Never the visible
 /// point for a whole tree: the app hit-tests each element for it, a long list goes from milliseconds to seconds.
 const ATTRIBUTES: [u64; 10] = [21, 45, 66, 33, 25, 53, 27, 77, WINDOW, 8];
@@ -911,13 +919,56 @@ impl Simulator {
     /// does: the app's `accessibilityActivate`, no touch. `None`: no such element in the last walk. `Some(false)`: the
     /// app said it did nothing.
     pub fn press(&mut self, element: &Value) -> Result<Option<bool>> {
+        let Some(index) = self.listed_at(element) else { return Ok(None) };
+        self.perform(self.handles[index], PRESS, std::ptr::null_mut()).map(Some)
+    }
+
+    fn listed_at(&self, element: &Value) -> Option<usize> {
         let same = |listed: &Value| ["frame", "label", "id"].iter().all(|field| listed[field] == element[field]);
-        let Some(index) = self.listed.iter().position(same) else { return Ok(None) };
+        self.listed.iter().position(same)
+    }
+
+    fn perform(&mut self, handle: Id, action: u64, parameters: Id) -> Result<bool> {
+        let answer = self.accessibility_action(PERFORM_ACTION, action, handle, parameters, FLAT_TREE)?;
+        number_of(answer)
+            .map(|done| done != 0)
+            .ok_or_else(|| missing(ACCESSIBILITY_HOOK, &format!("a yes or no to an action ({})", class_name(answer))))
+    }
+
+    /// Another action of the element of the last walk: `increment` or `decrement` of an adjustable one, or one of the
+    /// app's own by its name. `None`: no such element in the last walk. `Err` inside: it lacks the action, with the
+    /// ones it has. UIKit answers yes to an increment of any element, so whether it has one is read from its
+    /// `adjustable` trait, never from that answer.
+    pub fn act(&mut self, element: &Value, asked: &str) -> Result<Option<std::result::Result<bool, Vec<String>>>> {
+        let Some(index) = self.listed_at(element) else { return Ok(None) };
         let handle = self.handles[index];
-        let answer = self.accessibility_action(PERFORM_ACTION, PRESS, handle, std::ptr::null_mut(), FLAT_TREE)?;
-        match number_of(answer) {
-            Some(done) => Ok(Some(done != 0)),
-            None => Err(missing(ACCESSIBILITY_HOOK, &format!("a yes or no to a press ({})", class_name(answer)))),
+        let is_adjustable =
+            self.listed[index]["traits"].as_array().is_some_and(|traits| traits.contains(&json!("adjustable")));
+        let standard = [("increment", INCREMENT), ("decrement", DECREMENT)];
+        let mut actions: Vec<(String, u64, Id)> = standard
+            .into_iter()
+            .filter(|_| is_adjustable)
+            .map(|(name, action)| (name.to_string(), action, std::ptr::null_mut()))
+            .collect();
+        let parameters = ns_dictionary("attributes", ns_numbers(&[CUSTOM_ACTIONS]));
+        let answer = self.accessibility_request(READ_ATTRIBUTES, handle, parameters, FLAT_TREE)?;
+        if !is_a(answer, c"NSDictionary") {
+            return Err(missing(ACCESSIBILITY_HOOK, "an element's own actions"));
+        }
+        let own: Id = unsafe { send1(answer, "objectForKey:", ns_number(CUSTOM_ACTIONS)) };
+        for at in 0..count_of(own) {
+            let entry: Id = unsafe { send1(own, "objectAtIndex:", at) };
+            if !is_a(entry, c"NSDictionary") {
+                continue;
+            }
+            if let Some(name) = text_of(unsafe { send1(entry, "objectForKey:", ns_string("AXPCustomActionName")) }) {
+                actions.push((name, CUSTOM, entry));
+            }
+        }
+        let names: Vec<&str> = actions.iter().map(|(name, ..)| name.as_str()).collect();
+        match crate::runner::named_action(&names, asked) {
+            Some(at) => self.perform(handle, actions[at].1, actions[at].2).map(|done| Some(Ok(done))),
+            None => Ok(Some(Err(actions.into_iter().map(|(name, ..)| name).collect()))),
         }
     }
 

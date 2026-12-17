@@ -132,7 +132,7 @@ ddp swipe list 0,100             # also drag, double-tap, long-press; places are
 ddp drag 0,0 300,0 --through 300,300   # a path through each place; pinch <el> --scale 2 (Android --device)
 ddp toggle @e5 on                # a switch, checkbox or radio: one touch, then the on or off the app reports
 ddp activate @e3                 # its accessibility action, as VoiceOver or TalkBack press it, no touch
-ddp activate @e3 --action Delete # Android: one of its other actions (an app's own by label, increment, long-press...)
+ddp activate @e3 --action Delete # one of its other actions (an app's own by label, increment, decrement; Android: long-press...)
 ddp check tappable               # controls a touch does not reach (disabled, covered, outside or taken by their parent), no touching
 ddp type "ana@example.com" --into @e5   # tap the field, then type as the keyboard does
 ddp press Enter

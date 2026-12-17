@@ -50,7 +50,7 @@ ddp swipe|drag <from> <to> --through <place> ...   along a path: one finger thro
 ddp pinch <place> --scale 2|0.5 [--for 400ms]      two fingers apart (zoom in) or together; Android --device only
 ddp double-tap <place> | long-press <place> [--for 800ms]
 ddp toggle <element> on|off                 a switch, checkbox or radio set with one real touch, then read back from the app
-ddp activate <element> [--action <name>]   its accessibility action (as VoiceOver or TalkBack press it), no touch; with or without the library. Android: --action long-press, increment, decrement (a slider), dismiss, expand, collapse, scroll-forward, scroll-back, or the label of one of the app's own actions (Compose customActions); a name the element lacks is refused (no_action) with the ones it has
+ddp activate <element> [--action <name>]   its accessibility action (as VoiceOver or TalkBack press it), no touch; with or without the library. --action increment or decrement (a slider), the label of one of the app's own actions (SwiftUI accessibilityAction(named:), UIKit accessibilityCustomActions, Compose customActions), and on Android long-press, dismiss, expand, collapse, scroll-forward, scroll-back; a name the element lacks is refused (no_action) with the ones it has
 ddp tap|double-tap|swipe|drag|pinch|long-press|type|press|tree ... --device <device>   without the library: labels or x,y, no checks
 ddp walk start "<task>" | expect <element> | end pass|fail [--note ..] | show | list   a task step by step, kept as a file
 ddp walk replay [<walk>] [--device <id>] [--junit F] | parity [<walk>]   the walk again with no model; iOS against Android
