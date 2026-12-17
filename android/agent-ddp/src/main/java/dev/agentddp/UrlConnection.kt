@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.ProtocolException
 import java.net.URL
 import java.security.Permission
 import java.security.Principal
@@ -35,8 +36,8 @@ internal class ListedConnection(private val connection: HttpURLConnection) : Htt
 
     override fun getOutputStream(): OutputStream = recorder.sent(recorder.sending { connection.outputStream })
     override fun getInputStream(): InputStream = recorder.received(recorder.answering { connection.inputStream })
-    // Asking for the error stream sends nothing, so it is not a reason to ask for the status either.
-    override fun getErrorStream(): InputStream? = connection.errorStream?.let(recorder::received)
+    // On Android this sends the request when nothing has yet, unlike the JDK's own.
+    override fun getErrorStream(): InputStream? = recorder.answering { connection.errorStream }?.let(recorder::received)
     override fun getResponseCode() = recorder.answering { connection.responseCode }
     override fun getResponseMessage(): String? = recorder.answering { connection.responseMessage }
     override fun getHeaderField(name: String?): String? = recorder.answering { connection.getHeaderField(name) }
@@ -84,8 +85,8 @@ internal class ListedSecureConnection(private val connection: HttpsURLConnection
 
     override fun getOutputStream(): OutputStream = recorder.sent(recorder.sending { connection.outputStream })
     override fun getInputStream(): InputStream = recorder.received(recorder.answering { connection.inputStream })
-    // Asking for the error stream sends nothing, so it is not a reason to ask for the status either.
-    override fun getErrorStream(): InputStream? = connection.errorStream?.let(recorder::received)
+    // On Android this sends the request when nothing has yet, unlike the JDK's own.
+    override fun getErrorStream(): InputStream? = recorder.answering { connection.errorStream }?.let(recorder::received)
     override fun getResponseCode() = recorder.answering { connection.responseCode }
     override fun getResponseMessage(): String? = recorder.answering { connection.responseMessage }
     override fun getHeaderField(name: String?): String? = recorder.answering { connection.getHeaderField(name) }
@@ -142,6 +143,7 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
     private val sentBody = KeptBytes()
     private var listed = false
     private var entry: String? = null
+    private var isBodyRead = false
     private val streams = IdentityHashMap<Any, Any>()
 
     /** A call that may send the request and reads no answer: `connect`, opening the request body. */
@@ -149,6 +151,9 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
         starting()
         return try {
             call()
+        } catch (misuse: ProtocolException) {
+            // The call was wrong (a body on a GET), the request was not sent: the app may still send it.
+            throw misuse
         } catch (error: IOException) {
             failed(error)
             throw error
@@ -196,7 +201,7 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
         listed = true
         val headers = connection.headerFields.orEmpty().filterKeys { it != null }.mapValues { it.value.joinToString() }
         entry = NetworkLog.add(connection.requestMethod, asked, requestHeaders, sentBody.bytes(), status, headers, null,
-            connection.contentLengthLong.coerceAtLeast(0), null, startedAt, System.currentTimeMillis() - startedAt,
+            connection.contentLengthLong.takeIf { it >= 0 }, null, startedAt, System.currentTimeMillis() - startedAt,
             requestBytes = sentBody.count)
     }
 
@@ -207,8 +212,13 @@ internal class ConnectionRecorder(private val connection: HttpURLConnection) {
             error.toString(), startedAt, System.currentTimeMillis() - startedAt, requestBytes = sentBody.count)
     }
 
-    /** The size only for a body read to its end: a stream closed early says nothing about the rest. */
+    /**
+     * The size only for a body read to its end: a stream closed early says nothing about the rest. Once: Android gives
+     * a new stream at each `getInputStream`, and a second one starts where the first ended.
+     */
     @Synchronized private fun bodyRead(body: KeptBytes, toTheEnd: Boolean) {
+        if (isBodyRead) return
+        isBodyRead = true
         entry?.let { NetworkLog.amend(it, body.bytes(), body.count.takeIf { toTheEnd }) }
     }
 }

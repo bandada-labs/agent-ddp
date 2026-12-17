@@ -160,7 +160,7 @@ Written by the CLI, not the library: after the frames of a take a check recorded
 {"type": "request", "id": "n12", "method": "GET", "url": "https://...", "status": 200, "ms": 84, "responseBytes": 512, "startedAt": 1761210000000}
 ```
 
-`net.get` adds headers and bodies. Redaction happens inside the app before the entry is kept: `Authorization`, `Cookie`, any header, query item or JSON key that matches `secret|token|key|password|attest`, and values the app registers. Bodies are cut at 16 KB.
+`net.get` adds headers and bodies. Redaction happens inside the app before the entry is kept: `Authorization`, `Cookie`, any header, query item or JSON key that matches `secret|token|key|password|attest`, and values the app registers. Bodies are cut at 16 KB; JSON that is cut, or does not parse, has the value after each such key masked in its text. `responseBytes` is left out while the size is unknown (a chunked answer the app has not read to its end).
 
 ## Recordings
 

@@ -1855,12 +1855,13 @@ pub fn android_socket(app: &str) -> String {
 
 pub fn net_line(request: &Value) -> String {
     let status = request.get("status").or_else(|| request.get("error")).map(py::str).unwrap_or_else(|| "failed".into());
+    // Android leaves the size out while a body of unknown length is not read to its end.
+    let size = request.get("responseBytes").map(py::str).unwrap_or_else(|| "?".into());
     format!(
-        "{} {} {status} {}ms {}B {}",
+        "{} {} {status} {}ms {size}B {}",
         py::str(&request["id"]),
         py::str(&request["method"]),
         py::fixed(&request["ms"], 0),
-        py::str(&request["responseBytes"]),
         py::str(&request["url"])
     )
 }

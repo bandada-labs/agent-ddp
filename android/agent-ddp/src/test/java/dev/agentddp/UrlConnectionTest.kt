@@ -117,6 +117,54 @@ class UrlConnectionTest {
     }
 
     @Test
+    fun aSecretInABodyCutAt16KBIsMasked() {
+        val long = "x".repeat(LONG_BODY_BYTES)
+        val connection = open("/long-json")
+        connection.requestMethod = "POST"
+        connection.doOutput = true
+        connection.outputStream.use { it.write("""{"password":"REQUEST-SECRET","note":"$long"}""".toByteArray()) }
+        connection.inputStream.use { it.readBytes() }
+        val listed = entry("/long-json")
+        for (field in listOf("requestBody", "responseBody")) {
+            val body = listed.getString(field)
+            assertFalse(body.take(80), body.contains("SECRET"))
+            assertTrue(body.take(80), body.contains("[redacted]") && body.contains("xxx"))
+        }
+    }
+
+    @Test
+    fun textThatIsAlmostJsonHasItsSecretsMasked() {
+        fun shown(json: String) = Redactor(emptyList()).body(json.toByteArray())
+        assertEquals("""{"a":1,"token":"[redacted]","b":[2""", shown("""{"a":1,"token": "s\"x","b":[2"""))
+        assertEquals("""{"keys":"[redacted]", "b":3""", shown("""{"keys":{"x":["}","s"]}, "b":3"""))
+        assertEquals("""[{"password":"[redacted]"""", shown("""[{"password":"cut he"""))
+        assertEquals("""{"secret":"[redacted]",""", shown("""{"secret":12345,"""))
+        assertEquals("""{"say":"the token: x","n":1""", shown("""{"say":"the token: x","n":1"""))
+        assertEquals("not json: token", shown("not json: token"))
+    }
+
+    @Test
+    fun aCutInsideACharacterIsStillText() {
+        val shown = Redactor(emptyList()).body("ñ".repeat(10_000).toByteArray().copyOf(Redactor.BODY_LIMIT + 1))!!
+        assertTrue(shown.take(40), shown.startsWith("ñññ") && !shown.contains('�'))
+    }
+
+    @Test
+    fun aCallTheConnectionRefusesIsNotAFailedRequest() {
+        val connection = open("/misuse")
+        try {
+            connection.outputStream
+            fail("doOutput is false")
+        } catch (expected: java.net.ProtocolException) {
+            // The app's mistake, passed on; it may still send the request.
+        }
+        assertEquals(404, connection.responseCode)
+        val listed = entries("/misuse").single()
+        assertEquals(404, listed.getInt("status"))
+        assertFalse(listed.has("error"))
+    }
+
+    @Test
     fun anHttpsConnectionStaysOneAndAWrappedOneIsNotWrappedAgain() {
         val secure = AgentDdpNetwork.wrap(URL("https://127.0.0.1:1/").openConnection() as HttpURLConnection)
         assertTrue(secure is HttpsURLConnection)
@@ -164,6 +212,7 @@ class UrlConnectionTest {
             val (status, type, body) = when (path) {
                 "/ok" -> Triple("200 OK", "application/json", OK_BODY)
                 "/echo" -> Triple("200 OK", "text/plain", requestLine)
+                "/long-json" -> Triple("200 OK", "application/json", """{"token":"RESPONSE-SECRET","note":"${"x".repeat(LONG_BODY_BYTES)}"}""")
                 "/long", "/early" -> Triple("200 OK", "text/plain", "x".repeat(LONG_BODY_BYTES))
                 else -> Triple("404 Not Found", "text/plain", "nope")
             }

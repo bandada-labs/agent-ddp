@@ -150,7 +150,9 @@ internal object NetworkLog {
 
     fun add(
         method: String, url: String, requestHeaders: Map<String, String>, requestBody: ByteArray?,
-        status: Int?, responseHeaders: Map<String, String>, responseBody: ByteArray?, responseBytes: Long,
+        status: Int?, responseHeaders: Map<String, String>, responseBody: ByteArray?,
+        /** Null when the answer did not say how long its body is. */
+        responseBytes: Long?,
         error: String?, startedAtMillis: Long, durationMillis: Long, extra: JSONObject? = null,
         // For a caller that kept only the start of a long request body.
         requestBytes: Long = requestBody?.size?.toLong() ?: 0,
@@ -230,13 +232,74 @@ internal class Redactor(private val values: List<String>) {
         return text(url.substringBefore('?') + "?" + cleaned)
     }
 
+    /** [bytes] is the whole body, or its first [BODY_LIMIT] + 1 bytes. */
     fun body(bytes: ByteArray?): String? {
         if (bytes == null || bytes.isEmpty()) return null
-        val string = bytes.toString(Charsets.UTF_8)
+        val decoded = bytes.toString(Charsets.UTF_8)
+        // The cut can fall inside a character.
+        val string = if (bytes.size > BODY_LIMIT) decoded.trimEnd('�') else decoded
         if (string.contains('�')) return "<${bytes.size} bytes, not text>"
         val json = runCatching { JSONTokener(string).nextValue() }.getOrNull()
-        val cleaned = if (json is JSONObject || json is JSONArray) redactJson(json).toString() else string
+        val cleaned = when {
+            json is JSONObject || json is JSONArray -> redactJson(json).toString()
+            // Cut, or not quite JSON: it does not parse, and its secrets are still not to be shown.
+            string.trimStart().firstOrNull().let { it == '{' || it == '[' } -> redactJsonText(string)
+            else -> string
+        }
         return cut(text(cleaned))
+    }
+
+    /** JSON text that does not parse, with the value after each secret name masked, up to where the text ends. */
+    private fun redactJsonText(json: String): String {
+        val result = StringBuilder()
+        var at = 0
+        while (at < json.length) {
+            if (json[at] != '"') {
+                result.append(json[at++])
+                continue
+            }
+            val nameEnd = endOfString(json, at)
+            result.append(json, at, nameEnd)
+            val colon = skipSpace(json, nameEnd)
+            val name = json.substring(at + 1, nameEnd).let { raw -> runCatching { JSONTokener("\"$raw").nextValue() as String }.getOrDefault(raw) }
+            at = nameEnd
+            if (json.getOrNull(colon) != ':' || !isSecret(name)) continue
+            result.append(json, nameEnd, colon + 1).append('"').append(MASK).append('"')
+            at = endOfValue(json, skipSpace(json, colon + 1))
+        }
+        return result.toString()
+    }
+
+    private fun skipSpace(json: String, from: Int): Int = (from until json.length).firstOrNull { !json[it].isWhitespace() } ?: json.length
+
+    /** After the closing quote of the string that opens at [from], or the end of the text. */
+    private fun endOfString(json: String, from: Int): Int {
+        var at = from + 1
+        while (at < json.length && json[at] != '"') at += if (json[at] == '\\') 2 else 1
+        return minOf(at + 1, json.length)
+    }
+
+    private fun endOfValue(json: String, from: Int): Int {
+        var depth = 0
+        var at = from
+        while (at < json.length) {
+            when (json[at]) {
+                '"' -> {
+                    at = endOfString(json, at)
+                    if (depth == 0) return at
+                    continue
+                }
+                '{', '[' -> depth += 1
+                '}', ']' -> {
+                    if (depth == 0) return at
+                    depth -= 1
+                    if (depth == 0) return at + 1
+                }
+                ',' -> if (depth == 0) return at
+            }
+            at += 1
+        }
+        return json.length
     }
 
     private fun redactJson(value: Any?): Any? = when (value) {
