@@ -190,11 +190,24 @@ struct Redactor {
         secretName.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
     }
 
-    /// The values the app registered, masked as they are and as JSON may write them (some escape each `/`).
+    /// The values the app registered, as they are and as JSON may write them (some escape each `/`).
+    private var forms: [String] {
+        values.filter { !$0.isEmpty }.flatMap { value -> [String] in
+            let escaped = value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return [value, escaped].flatMap { [$0, $0.replacingOccurrences(of: "/", with: "\\/")] }
+        }
+    }
+
     func text(_ text: String) -> String {
-        values.filter { !$0.isEmpty }.reduce(text) {
-            $0.replacingOccurrences(of: $1, with: Self.mask)
-                .replacingOccurrences(of: $1.replacingOccurrences(of: "/", with: "\\/"), with: Self.mask)
+        forms.reduce(text) { $0.replacingOccurrences(of: $1, with: Self.mask) }
+    }
+
+    /// Text cut at the limit, without the start of a registered value the cut went through. Up to 3 characters of one
+    /// are as likely the start of any other word.
+    private func withoutCutValue(_ text: String) -> String {
+        forms.reduce(text) { result, form in
+            let cutAt = stride(from: form.count - 1, to: 3, by: -1).first { result.hasSuffix(form.prefix($0)) }
+            return cutAt.map { String(result.dropLast($0)) + Self.mask } ?? result
         }
     }
 
@@ -220,10 +233,12 @@ struct Redactor {
         }
         let json = String(string[found.upperBound...])
         if let cleaned = redactedJSON(Data(json.utf8)) { return cut(cleaned) }
-        // Not quite JSON, and its secrets are still not to be shown. Only as much as is shown is read through.
-        let masked = text(json)
-        guard masked.utf8.count > Self.bodyLimit else { return Self.redactJSONText(masked) }
-        return Self.redactJSONText(String(decoding: masked.utf8.prefix(Self.bodyLimit), as: UTF8.self)) + Self.cutNote
+        // Not quite JSON, and its secrets are still not to be shown. By name first: a registered value can be part of a
+        // name. Only as much as is shown is read through.
+        guard json.utf8.count > Self.bodyLimit else { return text(Self.redactJSONText(json)) }
+        var start = String(decoding: json.utf8.prefix(Self.bodyLimit), as: UTF8.self)
+        while start.last == "\u{FFFD}" { start.removeLast() }
+        return text(Self.redactJSONText(withoutCutValue(start))) + Self.cutNote
     }
 
     private func redactedJSON(_ data: Data) -> String? {

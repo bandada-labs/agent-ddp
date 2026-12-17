@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 const IOS_BASE: &str = "ddp-base";
 const ANDROID_BASE: &str = "ddp_base";
 /// The Android guest's RAM, in MB. The emulator raises anything under 2560 to 2560 unless it is started with -lowram;
-/// at 1792 an app's full test set passed the same as at 2560, with 0.5 to 0.9 GB less host memory per emulator. 1536
+/// at 1792 an app's full test set passed the same as at 2560, with 3.0 GB of host memory per emulator (built-in apps off)
+/// against 3.8 GB. 1536
 /// saves another 0.25 GB, but one of two emulators ran out of swap in each of 3 full sets, and in none at 1792.
 const ANDROID_GUEST_MB: u32 = 1792;
 

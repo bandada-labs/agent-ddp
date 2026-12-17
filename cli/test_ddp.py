@@ -1270,6 +1270,7 @@ with tempfile.TemporaryDirectory() as directory:
     for walked_key, saw_several, pressed, code in (
             ("Delete [2]", False, [[0, 400, 100, 50]], 0), ("Delete", True, [[0, 300, 100, 50]], 0),
             ("Delete", False, [], 1), ("Delete [7]", False, [], 1)):
+        step["places"][0].pop("inside_first", None)
         step["places"][0]["seen"]["key"] = walked_key
         step["places"][0]["first_of_several"] = saw_several
         second_walk.write_text("".join(json.dumps(line) + "\n" for line in (header, step, *rest)))
@@ -1277,12 +1278,25 @@ with tempfile.TemporaryDirectory() as directory:
         elsewhere = ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
         assert elsewhere.returncode == code and [params["frame"] for _, params in app.runner] == pressed, \
             elsewhere.stdout + elsewhere.stderr + str(app.runner)
-        assert code == 0 or "several elements on screen have that name" in elsewhere.stdout, elsewhere.stdout
+        assert code == 0 or "nothing says which one here is the walked one" in elsewhere.stdout, elsewhere.stdout
     # A tap there is no guess either.
     step["command"], step["argv"] = "tap", ["tap", "Delete"]
     second_walk.write_text("".join(json.dumps(line) + "\n" for line in (header, step)))
     tapped = ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
-    assert tapped.returncode == 1 and "several elements on screen have that name" in tapped.stdout and app.runner == [], tapped.stdout
+    assert tapped.returncode == 1 and "nothing says which one" in tapped.stdout and app.runner == [], tapped.stdout
+    # Walked on a third one that stood apart, with one here: not the same. Inside the first (a button's text), it is.
+    # A swipe from a point never meant the element under it, and a name that ends in a number of its own is plain.
+    save = {"key": "save [3]", "id": "save", "label": "Save", "frame": [10, 20, 200, 80]}
+    own_number = {"key": "Delete", "id": None, "label": "Delete", "frame": [0, 300, 100, 50]}
+    for command, place, code in (
+            ("tap", {"given": "save [3]", "at": [110, 60], "seen": save, "inside_first": False}, 1),
+            ("tap", {"given": "save [3]", "at": [110, 60], "seen": save, "inside_first": True}, 0),
+            ("swipe", {"given": "50,325", "at": [50, 325], "seen": own_number}, 0)):
+        ends = [place, {"given": "50,100", "at": [50, 100], "seen": own_number}] if command == "swipe" else [place]
+        second_walk.write_text("".join(json.dumps(line) + "\n" for line in (header, {**step, "command": command, "places": ends})))
+        there = ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
+        assert there.returncode == code, str(place) + there.stdout + there.stderr
+    app.runner = []
     # A scroll in the first of two with one name, given by its ref, replays in the same one. The walk notes that the
     # name was shared.
     first_ref = re.search(r'(@e\d+) Button "Delete" \[0,300 100x50\]', rows).group(1)

@@ -37,7 +37,16 @@ final class RedactorTests: XCTestCase {
         XCTAssertEqual(shown(#"{"a":"ab/cd=="}"#, values: values), #"{"a":"[redacted]"}"#)
         XCTAssertEqual(shown(#"{"a":"ab\/cd==","#, values: values), #"{"a":"[redacted]","#)
         XCTAssertEqual(shown(#"{"a":"a\"quote"}"#, values: values), #"{"a":"[redacted]"}"#)
+        XCTAssertEqual(shown(#"{"a":"a\"quote","#, values: values), #"{"a":"[redacted]","#)
+        // One that is also part of a secret name does not uncover what the name hides.
+        XCTAssertEqual(shown(#"{"password":"hunter2","a":1,}"#, values: ["password"]), #"{"[redacted]":"[redacted]","a":1,}"#)
+        XCTAssertFalse(shown("{\"a\":1}\n{\"client_secret\":\"S3CR3T\"}", values: ["secret"]).contains("S3CR3T"))
     }
+
+    func testTheCutShowsNoStartOfARegisteredValue() {
+        let start = #"{"x":""#
+        let body = start + String(repeating: "y", count: 16 * 1024 - start.count - 6) + "SECRETVALUE\",\"a\":"
+        XCTAssertFalse(shown(body, values: ["SECRETVALUE"]).contains("SECRE"))    }
 
     func testALongBodyIsCutAndSaysSo() {
         let long = String(repeating: "y", count: 20_000)

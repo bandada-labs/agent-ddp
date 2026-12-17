@@ -226,10 +226,13 @@ internal class Redactor(private val values: List<String>) {
         fun isSecret(name: String) = secretName.containsMatchIn(name)
     }
 
-    /** The values the app registered, masked as they are and as JSON may write them (Android's escapes each `/`). */
-    fun text(text: String) = values.filter { it.isNotEmpty() }.fold(text) { result, value ->
-        result.replace(value, MASK).replace(value.replace("/", "\\/"), MASK)
-    }
+    /** The values the app registered, as they are and as JSON may write them (Android's escapes each `/`). */
+    private val forms = values.filter { it.isNotEmpty() }.flatMap { value ->
+        val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        listOf(value, escaped, value.replace("/", "\\/"), escaped.replace("/", "\\/"))
+    }.distinct()
+
+    fun text(text: String) = forms.fold(text) { result, form -> result.replace(form, MASK) }
 
     fun headers(headers: Map<String, String>) = headers.mapValues { (name, value) -> if (isSecret(name)) MASK else text(value) }
 
@@ -265,8 +268,8 @@ internal class Redactor(private val values: List<String>) {
         return cut(text(cleaned), isCut)
     }
 
-    private fun withoutCutValue(text: String): String = values.fold(text) { result, value ->
-        val cutAt = (value.length - 1 downTo SHOWN_OF_CUT_VALUE + 1).firstOrNull { result.endsWith(value.take(it)) }
+    private fun withoutCutValue(text: String): String = forms.fold(text) { result, form ->
+        val cutAt = (form.length - 1 downTo SHOWN_OF_CUT_VALUE + 1).firstOrNull { result.endsWith(form.take(it)) }
         if (cutAt == null) result else result.dropLast(cutAt) + MASK
     }
 

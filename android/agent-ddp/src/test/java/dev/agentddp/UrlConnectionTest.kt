@@ -169,6 +169,8 @@ class UrlConnectionTest {
         val redactor = Redactor(listOf("ab/cd==", "a\"quote"))
         assertEquals("""{"a":"[redacted]",""", redactor.body("""{"a":"ab\/cd==",""".toByteArray()))
         assertEquals("[redacted]", JSONObject(redactor.body("""{"a":"a\"quote"}""".toByteArray())!!).getString("a"))
+        assertEquals("""{"a":"[redacted]",""", redactor.body("""{"a":"a\"quote",""".toByteArray()))
+        assertEquals("""{"[redacted]":"[redacted]","a":""", Redactor(listOf("password")).body("""{"password":"hunter2","a":""".toByteArray()))
         assertEquals("plain [redacted]... [cut at 16 KB]", redactor.body("plain ab/cd=".toByteArray(), 99))
     }
 

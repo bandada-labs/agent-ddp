@@ -204,7 +204,9 @@ fn expect(args: &Args) -> Result<i32> {
     };
     let wanted = crate::queries::resolve_ref(&args.value.clone().unwrap_or_default())?;
     let header = lines(&file)?.first().cloned().unwrap_or(json!({}));
+    let mut on_screen = Vec::new();
     let found = wait_for(&header_target(&header, args), |elements| {
+        on_screen = elements.to_vec();
         elements
             .iter()
             .find(|e| element_key(e) == wanted || e["label"] == wanted.as_str() || e["id"] == wanted.as_str())
@@ -212,7 +214,9 @@ fn expect(args: &Args) -> Result<i32> {
     })?;
     let number = lines(&file)?.iter().filter(|l| l["type"] == "step" || l["type"] == "expect").count() + 1;
     let ok = found.is_some();
-    append(&file, &json!({"type": "expect", "n": number, "given": wanted, "seen": found, "ok": ok}))?;
+    let mut step = json!({"type": "expect", "n": number, "given": wanted, "seen": found, "ok": ok});
+    note_shared_name(&mut step, &on_screen);
+    append(&file, &step)?;
     if !ok {
         fail!(
             format!("{} is not on screen", py::dumps(&json!(wanted))),
@@ -392,20 +396,40 @@ fn list() -> Result<i32> {
 struct Found {
     at: (f64, f64),
     key: Option<String>,
-    /// Others on screen fit as well, and nothing says which one the walk meant.
-    is_one_of_several: bool,
+    /// Others have that name, here or in the walk, and nothing says that this is the one the walk meant.
+    is_unsure: bool,
 }
 
-/// A place an action went to, for its step: what was asked, where the touch went, the element seen there, and whether
-/// others on screen had its name too. Only then does a plain `Delete` mean the first of several.
+/// A place an action went to, for its step: what was asked, where the touch went and the element seen there.
 pub fn place_note(given: &str, at: (f64, f64), seen: Option<Value>, elements: &[Value]) -> Value {
-    let second = seen.as_ref().map(|element| format!("{} [2]", element_key(element)));
-    let is_first_of_several = second.is_some_and(|second| elements.iter().any(|e| element_key(e) == second));
     let mut note = json!({"given": given, "at": [at.0, at.1], "seen": seen});
-    if is_first_of_several {
+    note_shared_name(&mut note, elements);
+    note
+}
+
+/// What tells elements with one name apart later. `first_of_several`: a plain `Delete` was the first of them.
+/// `inside_first`: whether a numbered `Delete [2]` lay in the first one, as a button's text does in the button.
+fn note_shared_name(note: &mut Value, elements: &[Value]) {
+    let seen = note["seen"].clone();
+    if seen.is_null() {
+        return;
+    }
+    let named = |key: &str| elements.iter().find(|e| element_key(e) == key);
+    if let Some((name, _)) = numbered(&seen) {
+        note["inside_first"] = json!(named(&name).is_some_and(|first| is_within(&seen, first)));
+    } else if named(&format!("{} [2]", element_key(&seen))).is_some() {
         note["first_of_several"] = json!(true);
     }
-    note
+}
+
+/// The name and the number of an element ddp numbered (`Delete [2]`), not of one whose own name ends that way.
+fn numbered(element: &Value) -> Option<(String, usize)> {
+    let key = element_key(element);
+    if element["id"] == key.as_str() || element["label"] == key.as_str() {
+        return None;
+    }
+    let (name, number) = key.strip_suffix(']')?.rsplit_once(" [")?;
+    Some((name.to_string(), number.parse().ok()?))
 }
 
 /// The elements on screen with the id of a walked place's element, else with its label; one with neither is known by
@@ -426,24 +450,25 @@ fn same_name<'a>(place: &Value, elements: &'a [Value], same_platform: bool) -> V
     }
 }
 
-/// How many elements of one name an expected `Delete [2]` needs on screen: 2. A plain name needs one.
+/// How many elements of one name an expected `Delete [2]` needs on screen: 2. A plain name needs one, and so does the
+/// text inside a button of the same name.
 fn expected_count(step: &Value) -> usize {
-    let given = py::str(&step["given"]);
-    let is_numbered = step["seen"]["key"] == given.as_str() && step["seen"]["label"] != given.as_str();
-    let number = given.strip_suffix(']').and_then(|name| name.rsplit_once(" [")).and_then(|(_, n)| n.parse().ok());
-    number.filter(|_| is_numbered).unwrap_or(1)
+    match numbered(&step["seen"]) {
+        Some((_, number)) if step["given"] == step["seen"]["key"] && step["inside_first"] != true => number,
+        _ => 1,
+    }
 }
 
 /// The element a walked place points at now: the same id, else the same label; on the same platform the one nearest
 /// to where it was and not much bigger or smaller. A place that was only a point, with nothing seen there, is found
 /// again only on the same platform and screen. On the other platform, where places differ, several with one name are
-/// told apart by the walked number (`Delete [2]`). None when nothing fits: the replay says the target is gone.
+/// told apart by the walked number (`Delete [2]`) or by being one control. None when nothing fits: the replay says the target is gone.
 fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<Found> {
     let seen = &place["seen"];
     let at = place["at"].as_array().map(|a| (crate::py::f(&a[0]), crate::py::f(&a[1])));
     if seen.is_null() {
         // A point with no element under it: the same pixels mean the same place only on the same screen.
-        return at.filter(|_| same_platform).map(|at| Found { at, key: None, is_one_of_several: false });
+        return at.filter(|_| same_platform).map(|at| Found { at, key: None, is_unsure: false });
     }
     let mut candidates = same_name(place, elements, same_platform);
     let [sx, sy, sw, sh] = crate::model::rect(&seen["frame"]);
@@ -457,16 +482,21 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
         candidates.sort_by(|a, b| distance(a, old).total_cmp(&distance(b, old)));
     }
     let first = *candidates.first()?;
-    let (element, is_one_of_several) = if same_platform {
+    let (element, is_unsure) = if same_platform {
         (first, false)
     } else {
-        let walked_key = element_key(seen);
-        let is_numbered = walked_key.ends_with(']') && seen["label"] != walked_key.as_str();
-        let walked = candidates.iter().find(|e| is_numbered && element_key(e) == walked_key);
-        // A button and the text in it can both have the name: the rest inside the first are one control.
-        let is_one_control = candidates.iter().all(|e| is_within(e, first));
-        let is_first = place["first_of_several"] == true || is_one_control;
-        (walked.copied().unwrap_or(first), walked.is_none() && (is_numbered || !is_first) && candidates.len() > 1)
+        let is_numbered = numbered(seen).is_some();
+        let walked = candidates.iter().find(|e| is_numbered && element_key(e) == element_key(seen));
+        // A button and the text in it can both have the name: the rest inside one of them are one control.
+        let control = candidates.iter().find(|outer| candidates.iter().all(|e| is_within(e, outer)));
+        match (walked, control) {
+            (Some(walked), _) => (*walked, false),
+            // The walk saw another element than the first, and only the first is here.
+            _ if is_numbered && place["inside_first"] == false => (first, true),
+            _ if !is_numbered && place["first_of_several"] == true => (first, false),
+            (_, Some(control)) => (*control, false),
+            _ => (first, true),
+        }
     };
     // Where in the element the walk touched: the same share of the element now.
     let [x, y, w, h] = crate::model::rect(&element["frame"]);
@@ -474,7 +504,7 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
         Some((ax, ay)) if sw > 0.0 && sh > 0.0 => (((ax - sx) / sw).clamp(0.0, 1.0), ((ay - sy) / sh).clamp(0.0, 1.0)),
         _ => (0.5, 0.5),
     };
-    Some(Found { at: (x + w * share_x, y + h * share_y), key: Some(element_key(element)), is_one_of_several })
+    Some(Found { at: (x + w * share_x, y + h * share_y), key: Some(element_key(element)), is_unsure })
 }
 
 /// Whether an element's frame lies in another's, to a point.
@@ -665,17 +695,19 @@ fn replay(args: &Args) -> Result<i32> {
         let mut points = Vec::new();
         let mut keys = Vec::new();
         for place in &places {
+            // A swipe from a point moves what is there, whatever its name.
+            let is_anywhere = command == "swipe" && crate::hit::point(&py::str(&place["given"])).is_some();
             // Several for a moment can be one screen leaving as the next comes: only what stays so is refused.
-            let mut is_one_of_several = false;
+            let mut is_unsure = false;
             let found = wait_for(&target, |elements| {
                 let found = find_again(place, elements, same_platform);
-                is_one_of_several = found.as_ref().is_some_and(|found| found.is_one_of_several);
-                found.filter(|found| !found.is_one_of_several)
+                is_unsure = found.as_ref().is_some_and(|found| found.is_unsure && !is_anywhere);
+                found.filter(|_| !is_unsure)
             })?;
             match found {
-                None if is_one_of_several => {
+                None if is_unsure => {
                     failed = Some(format!(
-                        "step {number}, {command} {}: several elements on screen have that name, and the walk does not say which",
+                        "step {number}, {command} {}: several elements have that name, here or in the walk, and nothing says which one here is the walked one",
                         described(place)
                     ));
                     break;
@@ -869,4 +901,44 @@ fn parity(args: &Args) -> Result<i32> {
     let differ = if differences == 1 { "1 step differs".to_string() } else { format!("{differences} steps differ") };
     say!("parity {name}: ios {}, android {}; {differ}", state(&ios), state(&android));
     Ok(if differences == 0 && ios["ok"] == true && android["ok"] == true { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(key: &str, label: &str, frame: [i64; 4]) -> Value {
+        json!({"key": key, "label": label, "frame": frame})
+    }
+
+    #[test]
+    fn a_name_is_numbered_only_by_ddp() {
+        assert_eq!(numbered(&element("Delete [2]", "Delete", [0, 0, 1, 1])), Some(("Delete".into(), 2)));
+        assert_eq!(numbered(&element("Row [3]", "Row [3]", [0, 0, 1, 1])), None);
+        assert_eq!(numbered(&json!({"key": "row [3]", "id": "row [3]", "label": "x"})), None);
+        assert_eq!(numbered(&json!({"key": "Image [24,96 48x48]"})), None);
+        let own = json!({"given": "row [3]", "seen": {"key": "row [3]", "id": "row [3]"}});
+        assert_eq!(expected_count(&own), 1);
+    }
+
+    #[test]
+    fn a_button_and_its_text_are_one_control_in_either_order() {
+        let (button, text) = (element("Save", "Save", [0, 0, 100, 50]), element("Save [2]", "Save", [10, 10, 40, 20]));
+        let (text_first, button_second) =
+            (element("Save", "Save", [10, 10, 40, 20]), element("Save [2]", "Save", [0, 0, 100, 50]));
+        let apart = element("Save [2]", "Save", [0, 300, 100, 50]);
+        let walked = place_note("Save", (50.0, 25.0), Some(button.clone()), std::slice::from_ref(&button));
+        let found = |elements: &[Value]| {
+            let found = find_again(&walked, elements, false).unwrap();
+            (found.key.unwrap(), found.is_unsure)
+        };
+        assert_eq!(found(&[button.clone(), text.clone()]), ("Save".into(), false));
+        assert_eq!(found(&[text_first, button_second]), ("Save [2]".into(), false));
+        assert!(found(&[button.clone(), apart.clone()]).1);
+        // Walked on the text inside: the button alone is the same control. Walked on the one apart: it is not.
+        let on_text = place_note("Save [2]", (20.0, 20.0), Some(text.clone()), &[button.clone(), text]);
+        let on_apart = place_note("Save [2]", (50.0, 325.0), Some(apart.clone()), &[button.clone(), apart]);
+        assert!(!find_again(&on_text, std::slice::from_ref(&button), false).unwrap().is_unsure);
+        assert!(find_again(&on_apart, &[button], false).unwrap().is_unsure);
+    }
 }
