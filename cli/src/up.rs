@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 const IOS_BASE: &str = "ddp-base";
 const ANDROID_BASE: &str = "ddp_base";
 /// The Android guest's RAM, in MB. The emulator raises anything under 2560 to 2560 unless it is started with -lowram;
-/// at 1536 an app's full test set passed the same as at 2560 and 1792 (591 passed, none flaky), with about 0.25 GB
-/// less host memory than at 1792, which held 0.5 to 0.9 GB less than 2560.
-const ANDROID_GUEST_MB: u32 = 1536;
+/// at 1792 an app's full test set passed the same as at 2560, with 0.5 to 0.9 GB less host memory per emulator. 1536
+/// saves another 0.25 GB, but one of two emulators ran out of swap in each of 3 full sets, and in none at 1792.
+const ANDROID_GUEST_MB: u32 = 1792;
 
 /// A line about work done on the way to the device: with --json stdout holds only the answer, so it goes to stderr.
 macro_rules! progress {
@@ -2135,10 +2135,10 @@ mod tests {
     }
 
     #[test]
-    fn a_default_android_up_starts_the_guest_at_1536_mb_with_lowram() {
+    fn a_default_android_up_starts_the_guest_at_1792_mb_with_lowram() {
         let unset = crate::args::parse(&["up".into(), "--platform".into(), "android".into()]).unwrap();
         let guest_mb = unset.guest_memory.unwrap_or(ANDROID_GUEST_MB);
-        assert_eq!(guest_memory_arguments(guest_mb), ["-lowram", "-memory", "1536"]);
+        assert_eq!(guest_memory_arguments(guest_mb), ["-lowram", "-memory", "1792"]);
         let asked =
             crate::args::parse(&["up".into(), "--platform".into(), "android".into(), "--memory".into(), "2560".into()]);
         assert_eq!(guest_memory_arguments(asked.unwrap().guest_memory.unwrap()), ["-lowram", "-memory", "2560"]);
