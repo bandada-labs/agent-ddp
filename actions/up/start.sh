@@ -18,7 +18,11 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 # UP_ARGS is split on spaces on purpose: it holds several arguments.
 # shellcheck disable=SC2086
-answer=$("$DDP_BIN" up --platform android --background --json --image "$API" $UP_ARGS)
+answer=$("$DDP_BIN" up --platform android --background --json --image "$API" $UP_ARGS) || {
+  # With --json a refusal is on stdout, so it would end here unseen.
+  echo "$answer" >&2
+  exit 1
+}
 device=$(printf '%s' "$answer" | python3 -c 'import json, sys; print(json.load(sys.stdin)["device"])')
 {
   echo "DDP_DEVICE=$device"

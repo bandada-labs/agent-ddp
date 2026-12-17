@@ -80,7 +80,7 @@ jobs:
           awk -v heading="## $version " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > notes.md
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && exit 0
           if [ -s notes.md ]; then notes="--notes-file notes.md"; else notes="--generate-notes"; fi
-          gh release create "$GITHUB_REF_NAME" bin/ddp-* --title "$GITHUB_REF_NAME" $notes
+          gh release create "$GITHUB_REF_NAME" bin/ddp-* NOTICE --title "$GITHUB_REF_NAME" $notes
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-node@v4

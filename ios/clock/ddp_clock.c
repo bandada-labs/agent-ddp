@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <xlocale.h>
 
 typedef double CFAbsoluteTime;
 extern CFAbsoluteTime CFAbsoluteTimeGetCurrent(void);
@@ -55,7 +56,8 @@ static void read_state(const char *path) {
     if (!file) return;
     struct clock_state read = {MODE_REAL, 0, 0, 0, 0, 1};
     char word[16] = {0};
-    int fields = fscanf(file, "%lld %15s %lf %lf %lf", &read.revision, word, &read.real_anchor, &read.mock_anchor,
+    // In the C locale: an app may have set one that writes 1,5 for 1.5.
+    int fields = fscanf_l(file, NULL, "%lld %15s %lf %lf %lf", &read.revision, word, &read.real_anchor, &read.mock_anchor,
                         &read.rate);
     fclose(file);
     if (fields >= 2 && strcmp(word, "real") == 0) {

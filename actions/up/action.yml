@@ -16,7 +16,7 @@ inputs:
     description: The npm version of agent-ddp to install when `ddp` is empty.
     default: latest
   up-args:
-    description: More arguments for ddp up, such as --install app.apk --app com.example --wait-network.
+    description: More arguments for ddp up, such as --gpu vulkan or --wait-network. The boot starts before the job builds, so an --install needs an APK that is there already. Change cache-key with them: the cache keeps the snapshots of its first run.
     default: ""
   cache-key:
     description: Added to the cache key, to start a fresh cache.
@@ -33,6 +33,13 @@ runs:
       shell: bash
       run: |
         echo "ddp up's action boots an Android emulator on a Linux runner; an iOS simulator's UDID is not known before its boot" >&2
+        exit 2
+
+    - name: Only start or join
+      if: inputs.mode != 'start' && inputs.mode != 'join'
+      shell: bash
+      run: |
+        echo "mode is start or join" >&2
         exit 2
 
     - name: ddp

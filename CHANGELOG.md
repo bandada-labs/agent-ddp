@@ -45,6 +45,14 @@ Changes that users or agents will notice. Before 1.0, a minor version may change
 
 ### Fixed
 
+- Android library: a JSON body over 16 KB, or one that does not parse, was kept with its secrets in clear text, since ddp masked only JSON it could parse and it read the start of a long one. The value after each secret name is now masked in the text itself.
+- `ddp up` after an emulator died, with no `ddp down` in between, left the dead one's entry beside the new one: commands then said the live emulator had died. The new one takes its place.
+- `ddp down` and a restart leave an emulator alone that another folder or tool started on the port of one that died.
+- A plain `ddp up` (Android) whose snapshot the emulator turned down booted cold each time from then on. The next `up` saves it again.
+- The step after a lost emulator names every option of the `up` that made it (`--memory`, `--keep`, `--full` and others).
+- `ddp up` removes only the overlays in the emulator's own temp folder (`android-<user>`), never files in another folder named `android-*` there.
+- `ddp walk replay` presses the element it found for an `activate`, also when two elements share its label.
+- A JUnit report no longer holds characters XML does not allow (a terminal colour in a failure message), which made a parser refuse the whole file.
 - `ddp up` (Android): an emulator that ended before its boot was done (a crash, or stopped after the boot timeout or a missing renderer) left its read-only overlays in the temp folder, hundreds of MB each and in memory where `/tmp` is. `up` now notes them while it waits for the boot and removes them once the process is gone.
 - Android `tap` with the library touched a Compose element that the platform's action bar or a `Toolbar` lay over, in an app drawn edge to edge, and the touch went to the bar. The bars take every touch by their own code; the hit test now counts them, so the tap uses a point the bar leaves free or is refused as `covered`.
 - `ddp background` without `--app` on Android refuses when another app is in front (`not_in_front`), naming both. It took the session's app, sent it away and brought it back, so the app that was in front ended behind it.
