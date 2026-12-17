@@ -597,7 +597,8 @@ fn place(elements: &[Value], text: &str, from_ref: bool, device: &str) -> Result
     }
     // A ref or a numbered name (`Delete [2]`) names one element. A plain label or id may name several (a tab and
     // the bar titled like it): then no guess, a touch on the wrong one would read as the app's doing.
-    let exact = from_ref || text.ends_with(']');
+    // A replay names the element it found by its key.
+    let exact = from_ref || text.ends_with(']') || crate::walk::replaying();
     let named = elements.iter().find(|e| element_key(e) == text).filter(|_| exact);
     let candidates: Vec<&Value> = match named {
         Some(element) => vec![element],

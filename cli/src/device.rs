@@ -405,11 +405,15 @@ impl<'a> LevelFilter<'a> {
     }
 
     fn say_unread(&self) {
-        match self.unread {
-            0 => {}
-            1 => say!("... 1 line left out: no level ddp could read (run without --level to see it)"),
-            unread => say!("... {unread} lines left out: no level ddp could read (run without --level to see them)"),
-        }
+        say_unread_levels(self.unread);
+    }
+}
+
+pub fn say_unread_levels(unread: usize) {
+    match unread {
+        0 => {}
+        1 => say!("... 1 line left out: no level ddp could read (run without --level to see it)"),
+        unread => say!("... {unread} lines left out: no level ddp could read (run without --level to see them)"),
     }
 }
 
@@ -652,6 +656,8 @@ struct TestRun {
     stacks: Vec<(String, String)>,
     /// The run ended early: the process died, or the instrumentation never ran. The test running then, if any.
     stopped: Option<(String, Option<String>)>,
+    /// Tests named to the runner that it ended well without running (a class whose `@BeforeClass` failed).
+    not_run: Vec<String>,
     /// Every test that got its final code, in the order they ran.
     finished: Vec<String>,
     /// The tests that passed, by name.
@@ -1136,6 +1142,11 @@ fn run_tests_on(
     if plan.rerun_failed && done.run.stopped.is_none() {
         rerun_failed(&adb_program, device, runner, plan, &mut done.run)?;
     }
+    if let (Some(first), None) = (done.run.not_run.first(), &done.run.stopped) {
+        let count = done.run.not_run.len();
+        done.run.stopped =
+            Some((format!("{count} of the tests named to the runner did not run, {first} the first"), None));
+    }
     done.seconds = since(started);
     Ok(done)
 }
@@ -1266,12 +1277,8 @@ fn run_part(
             .into_iter()
             .filter(|test| !total.finished.contains(test))
             .collect();
-        if let Some(first) = never_ran.first() {
-            total.stopped = Some((
-                format!("{} of the tests named to the runner did not run, {first} the first", never_ran.len()),
-                None,
-            ));
-        }
+        // The device is fine, so it still takes from the queue; the run fails at its end.
+        total.not_run.extend(never_ran);
     }
     Ok(())
 }
@@ -1609,6 +1616,12 @@ impl TailQueue {
         chunk
     }
 
+    /// The tests no device took.
+    fn rest(&self) -> Vec<String> {
+        let left = self.classes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        left.iter().flat_map(|(_, class)| class.iter().cloned()).collect()
+    }
+
     fn is_empty(&self) -> bool {
         self.classes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
@@ -1774,7 +1787,7 @@ pub fn test(args: &mut Args) -> Result<i32> {
         };
         listing = Some(py::round_f(started.elapsed().as_secs_f64(), 1));
         let (parts, tail) = split_with_tail(&tests, &last_times, shards);
-        std::thread::scope(|scope| {
+        let mut ran = std::thread::scope(|scope| {
             let running: Vec<_> = devices
                 .iter()
                 .zip(&runners)
@@ -1794,7 +1807,16 @@ pub fn test(args: &mut Args) -> Result<i32> {
                     run.join().unwrap_or_else(|_| fail!("a device's test run ended unexpectedly", "command_failed"))
                 })
                 .collect::<Result<Vec<DeviceRun>>>()
-        })?
+        })?;
+        // Every device stopped before the queue was empty: what nobody took is said, not left out of the counts.
+        let left = tail.rest();
+        if let (Some(first), Some((why, _))) = (left.first(), ran.iter_mut().find_map(|run| run.run.stopped.as_mut())) {
+            why.push_str(&format!(
+                " {} more tests that no device had taken yet did not run, {first} the first.",
+                left.len()
+            ));
+        }
+        ran
     };
     let seconds = py::round_f(started.elapsed().as_secs_f64(), 1);
     save_test_times(&app, runs.iter().flat_map(|r| r.times.iter().cloned()));
@@ -3324,6 +3346,7 @@ mod tests {
                     "org.junit.ComparisonFailure: expected:<[expected]> but was:<[actual]>\n\tat org.junit.Assert.assertEquals(Assert.java:117)".into()
                 )],
                 stopped: None,
+                not_run: Vec::new(),
                 finished: ["packageName", "failsWhenAsked", "skipped"]
                     .map(|test| format!("dev.app.SampleTest#{test}"))
                     .to_vec(),

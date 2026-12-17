@@ -1190,6 +1190,7 @@ pub fn follow_logs(args: &Args) -> Result<i32> {
     let grep = args.grep.as_deref().map(str::to_lowercase);
     let mut control = open(&session)?;
     control.call("log.watch", json!({}))?;
+    let mut unread = 0;
     while let Some(event) = control.next_event(deadline)? {
         if event["method"] != "log.entry" {
             continue;
@@ -1201,8 +1202,13 @@ pub fn follow_logs(args: &Args) -> Result<i32> {
         }
         // The library names each line's level; one it did not name is not shown as the level asked for.
         let least = args.level.as_deref();
-        if least.is_some_and(|least| crate::device::passes_level(entry["level"].as_str(), least) != Some(true)) {
-            continue;
+        match least.map(|least| crate::device::passes_level(entry["level"].as_str(), least)) {
+            None | Some(Some(true)) => {}
+            Some(Some(false)) => continue,
+            Some(None) => {
+                unread += 1;
+                continue;
+            }
         }
         let time = state::local_time("%H:%M:%S", f(&entry["t"]) / 1000.0);
         let source = if args.source {
@@ -1218,6 +1224,7 @@ pub fn follow_logs(args: &Args) -> Result<i32> {
         };
         say!("{time} {} {}{source} {text}", py::str(&entry["level"]), py::str(&entry["tag"]));
     }
+    crate::device::say_unread_levels(unread);
     control.close();
     Ok(0)
 }

@@ -45,21 +45,49 @@ fn owned_devices() -> Vec<Value> {
     read_json(&devices_file()).and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
-fn save_owned(devices: &[Value]) -> Result<()> {
-    write_file(&devices_file(), py::dumps(&Value::Array(devices.to_vec())))?;
-    for device in devices.iter().filter(|d| d["platform"] == "android") {
-        if let Some(file) = machine_file(&py::str(&device["device"])) {
-            let mut entry = device.clone();
-            if let Ok(folder) = std::env::current_dir() {
-                entry["folder"] = json!(folder.display().to_string());
-            }
-            if let Some(session) = ctx().session_name {
-                entry["session"] = json!(session);
-            }
-            write_file(&file, py::dumps(&entry))?;
-        }
+/// Changes the folder's list of devices, read again under a lock: two commands can end at the same moment, and one that
+/// took a minute must not write back the list it read at its start.
+fn change_owned(change: impl FnOnce(&mut Vec<Value>)) -> Result<()> {
+    let _one_at_a_time = machine_lock("devices");
+    let mut devices = owned_devices();
+    change(&mut devices);
+    write_file(&devices_file(), py::dumps(&Value::Array(devices)))
+}
+
+/// Puts a device just started in the folder's list, in place of an entry with its serial: that one's emulator is gone,
+/// or the port would not have been free.
+fn own(device: &Value) -> Result<()> {
+    change_owned(|devices| {
+        devices.iter().filter(|old| old["device"] == device["device"]).for_each(remove_temp_images);
+        devices.retain(|old| old["device"] != device["device"]);
+        devices.push(device.clone());
+    })?;
+    let Some(file) = machine_file(&py::str(&device["device"])).filter(|_| device["platform"] == "android") else {
+        return Ok(());
+    };
+    let mut entry = device.clone();
+    if let Ok(folder) = std::env::current_dir() {
+        entry["folder"] = json!(folder.display().to_string());
     }
-    Ok(())
+    if let Some(session) = ctx().session_name {
+        entry["session"] = json!(session);
+    }
+    write_file(&file, py::dumps(&entry))
+}
+
+fn lock_file(name: &str) -> Option<std::fs::File> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let folder = PathBuf::from(home).join(".ddp").join("locks");
+    std::fs::create_dir_all(&folder).ok()?;
+    std::fs::OpenOptions::new().create(true).append(true).open(folder.join(format!("{name}.lock"))).ok()
+}
+
+/// A lock every ddp on this machine waits for, let go when it is dropped or the process ends. None when it cannot be
+/// made: the work goes on without it.
+fn machine_lock(name: &str) -> Option<std::fs::File> {
+    let file = lock_file(name)?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 /// The emulators `ddp up` made on this machine, in any folder, kept in the home folder like the leases, so
@@ -107,10 +135,9 @@ pub fn up(args: &mut Args) -> Result<i32> {
     if let Some(device) = args.join.clone() {
         return join(&device);
     }
-    if args.background {
-        return up_in_background(args);
-    }
-    let answered = up_or_refuse(args).inspect_err(|refused| {
+    let in_background = args.background;
+    let answered = if in_background { up_in_background(args) } else { up_or_refuse(args) };
+    let answered = answered.inspect_err(|refused| {
         let line = format!(
             "{} owner={} {asked} code={} {}\n",
             chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
@@ -124,12 +151,10 @@ pub fn up(args: &mut Args) -> Result<i32> {
             let _ = opened.and_then(|mut log| std::io::Write::write_all(&mut log, line.as_bytes()));
         }
     });
-    // The up a --background started: its code goes beside its answer, for --join.
-    if let Some(marker) = std::env::var_os(BACKGROUND_MARKER).map(PathBuf::from) {
-        if let Some(mut started) = read_json(&marker) {
-            started["code"] = json!(if answered.is_ok() { 0 } else { 1 });
-            let _ = std::fs::write(&marker, py::dumps(&started));
-        }
+    // The up a --background started: its code goes beside its answer, for --join. In a file of its own, since the
+    // command that started it may still be writing the marker.
+    if let Some(marker) = std::env::var_os(BACKGROUND_MARKER).map(PathBuf::from).filter(|_| !in_background) {
+        let _ = std::fs::write(marker.with_extension("code"), if answered.is_ok() { "0" } else { "1" });
     }
     answered
 }
@@ -146,6 +171,14 @@ fn background_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".ddp").join("up-background"))
 }
 
+/// How long `--join` still waits for the process once its code is written: that is an up's last step.
+const JOIN_LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// The exit code a background up wrote when it ended.
+fn background_code(marker: &Path) -> Option<i32> {
+    std::fs::read_to_string(marker.with_extension("code")).ok()?.trim().parse().ok()
+}
+
 /// Ports a background up took less than `BACKGROUND_HOLD` ago and that have no answer yet.
 fn ports_starting() -> Vec<u16> {
     let Some(dir) = background_dir() else { return Vec::new() };
@@ -154,8 +187,10 @@ fn ports_starting() -> Vec<u16> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| read_json(&entry.path()))
-        .filter(|marker| marker.get("code").is_none())
+        .map(|entry| entry.path())
+        .filter(|marker| background_code(marker).is_none())
+        .filter_map(|marker| read_json(&marker))
+        .filter(|marker| marker["pid"].as_u64().and_then(process_runs) != Some(false))
         .filter(|marker| now - marker["started"].as_i64().unwrap_or(0) < BACKGROUND_HOLD.as_secs() as i64)
         .filter_map(|marker| marker["port"].as_u64().map(|port| port as u16))
         .collect()
@@ -171,10 +206,11 @@ fn up_in_background(args: &Args) -> Result<i32> {
             "ddp up --platform android --background"
         );
     }
-    let port = match args.port {
-        Some(port) => asked_port(port)?,
+    let chosen = match args.port {
+        Some(port) => Port { number: asked_port(port)?, _held: None },
         None => free_emulator_port()?,
     };
+    let port = chosen.number;
     let serial = format!("emulator-{port}");
     let Some(dir) = background_dir() else {
         fail!("no home folder for ~/.ddp/up-background", "sdk_missing", "set HOME");
@@ -182,13 +218,16 @@ fn up_in_background(args: &Args) -> Result<i32> {
     std::fs::create_dir_all(&dir).map_err(|e| failure(format!("{}: {e}", dir.display()), "io", None))?;
     let (marker, out, err) =
         (dir.join(format!("{serial}.json")), dir.join(format!("{serial}.out")), dir.join(format!("{serial}.err")));
-    let mut argv: Vec<String> = std::env::args().skip(1).filter(|arg| arg != "--background").collect();
+    // This command's own words, not the process's: under `ddp mcp` and `ddp batch` those are another command's.
+    let mut argv: Vec<String> = args.argv.iter().filter(|arg| *arg != "--background").cloned().collect();
     if args.port.is_none() {
         argv.extend(["--port".to_string(), port.to_string()]);
     }
     let created =
         |path: &Path| std::fs::File::create(path).map_err(|e| failure(format!("{}: {e}", path.display()), "io", None));
-    write_file(&marker, py::dumps(&json!({"port": port, "started": chrono::Utc::now().timestamp()})))?;
+    let _ = std::fs::remove_file(marker.with_extension("code"));
+    let mut started = json!({"port": port, "started": chrono::Utc::now().timestamp()});
+    write_file(&marker, py::dumps(&started))?;
     let child = Command::new(std::env::current_exe().map_err(|e| failure(format!("ddp's own path: {e}"), "io", None))?)
         .args(&argv)
         .env(BACKGROUND_MARKER, &marker)
@@ -197,7 +236,6 @@ fn up_in_background(args: &Args) -> Result<i32> {
         .stderr(created(&err)?)
         .spawn()
         .map_err(|e| failure(format!("could not start the background up: {e}"), "boot_failed", None))?;
-    let mut started = read_json(&marker).unwrap_or(json!({}));
     started["pid"] = json!(child.id());
     write_file(&marker, py::dumps(&started))?;
     if ctx().json {
@@ -220,17 +258,33 @@ fn join(device: &str) -> Result<i32> {
         fail!(format!("no background up of {device}"), "not_found", "ddp devices");
     };
     let started = Instant::now();
+    let mut code_since: Option<Instant> = None;
     let answered = loop {
-        let state = read_json(&marker).unwrap_or(json!({}));
-        let pid = state["pid"].as_u64().unwrap_or(0);
-        if let Some(code) = state["code"].as_i64().filter(|_| !process_runs(pid)) {
-            break code;
+        // The process first, then its code: one that ended in between has written it.
+        let runs = read_json(&marker).and_then(|state| state["pid"].as_u64()).and_then(process_runs);
+        match background_code(&marker) {
+            Some(code) => {
+                if runs != Some(true) || code_since.get_or_insert_with(Instant::now).elapsed() > JOIN_LAST_WORDS {
+                    break code;
+                }
+            }
+            None if runs == Some(false) => {
+                let said = last_words(&marker.with_extension("err"));
+                let said = if said.is_empty() { said } else { format!(" It said:{said}") };
+                forget_background(&marker);
+                fail!(
+                    format!("the background up of {device} ended without an answer (it was killed).{said}"),
+                    "boot_failed",
+                    "ddp devices says whether its emulator runs; else start it again"
+                );
+            }
+            None => {}
         }
         if started.elapsed() > JOIN_WAIT {
             fail!(
                 format!("the background up of {device} has not answered in {} minutes", JOIN_WAIT.as_secs() / 60),
                 "boot_failed",
-                format!("ddp down {device}")
+                "ddp devices"
             );
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -245,21 +299,30 @@ fn join(device: &str) -> Result<i32> {
     if !printed.is_empty() {
         say!("{}", printed.trim_end());
     }
-    for file in [&marker, &out, &err] {
-        let _ = std::fs::remove_file(file);
-    }
-    Ok(answered as i32)
+    forget_background(&marker);
+    Ok(answered)
 }
 
-/// Whether a process on this machine still runs. Without `kill` (Windows) the code alone says it ended: an up writes
-/// it as its very last step, so only its last line of output can be on its way.
-fn process_runs(pid: u64) -> bool {
-    pid != 0
-        && Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+fn forget_background(marker: &Path) {
+    for extension in ["json", "out", "err", "code"] {
+        let _ = std::fs::remove_file(marker.with_extension(extension));
+    }
+}
+
+/// Whether a process on this machine still runs. One that ended and that nobody has waited for (a zombie, as in a
+/// container whose first process reaps none) does not. None where nothing can say (Windows, no `ps`).
+fn process_runs(pid: u64) -> Option<bool> {
+    if cfg!(windows) {
+        return None;
+    }
+    if cfg!(target_os = "linux") {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return Some(false) };
+        // "pid (name) state ...": the name may hold spaces and parentheses.
+        return Some(!stat.rsplit(')').next().unwrap_or_default().trim_start().starts_with('Z'));
+    }
+    let listed = Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat="]).output().ok()?;
+    let state = String::from_utf8_lossy(&listed.stdout).trim().to_string();
+    Some(!state.is_empty() && !state.starts_with('Z'))
 }
 
 fn up_or_refuse(args: &mut Args) -> Result<i32> {
@@ -285,6 +348,13 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if args.wait_network && platform == "ios" {
         fail!(
             "--wait-network is for the Android emulator: a simulator shares the Mac's network",
+            "bad_option",
+            "ddp up --platform ios"
+        );
+    }
+    if platform == "ios" && (args.guest_memory.is_some() || args.image.is_some()) {
+        fail!(
+            "--memory and --image are for the Android emulator: a simulator has no RAM size or system image of its own",
             "bad_option",
             "ddp up --platform ios"
         );
@@ -355,9 +425,7 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if let Some(port) = args.port {
         device["port"] = json!(port);
     }
-    let mut owned = owned_devices();
-    owned.push(device.clone());
-    save_owned(&owned)?;
+    own(&device)?;
     let id = py::str(&device["device"]);
     let answer = up_answer(&device, py::round_f(started.elapsed().as_secs_f64(), 1), ctx().json);
     if !ctx().json {
@@ -388,9 +456,18 @@ fn up_or_refuse(args: &mut Args) -> Result<i32> {
     if let Some(app) = args.app.clone() {
         args.device = Some(id.clone());
         args.platform = Some(platform.clone());
-        if let Some((session, snapshot)) = live::session_after_start(&platform, &id, &app, ENDPOINT_PATIENCE)? {
-            return live::keep_session(&session, &snapshot);
+        if ctx().json {
+            crate::state::push_capture(false);
         }
+        let kept = live::session_after_start(&platform, &id, &app, ENDPOINT_PATIENCE)
+            .and_then(|session| session.map_or(Ok(0), |(session, snapshot)| live::keep_session(&session, &snapshot)));
+        if ctx().json {
+            let said = crate::state::pop_capture();
+            if !said.trim().is_empty() {
+                crate::warn!("{}", said.trim_end());
+            }
+        }
+        return kept;
     }
     Ok(0)
 }
@@ -489,11 +566,17 @@ pub fn down(args: &mut Args) -> Result<i32> {
             // launchd_sim keeps the overrides on the host, keyed by this clone's UDID: gone with the clone.
             let _ = std::fs::remove_dir_all(ios_slim::store_dir(&id));
         } else {
-            // Read-only: the emulator saves nothing back to the base AVD.
-            capture_within(&adb_path()?, &["-s", &id, "emu", "kill"], ADB_PATIENCE);
-            crate::lease::drop_lease(&id);
+            // Once its process is gone, the emulator that answers on its serial is another owner's.
+            let gone = emulator_runs(device) == Some(false);
+            if !gone {
+                // Read-only: the emulator saves nothing back to the base AVD.
+                capture_within(&adb_path()?, &["-s", &id, "emu", "kill"], ADB_PATIENCE);
+            }
+            if crate::lease::held(&id).is_none_or(|lease| !gone || lease["pid"] == device["pid"]) {
+                crate::lease::drop_lease(&id);
+            }
             let forced = end_emulator_process(device);
-            let held = if released_by_adb(&id)? {
+            let held = if gone || released_by_adb(&id)? {
                 ""
             } else {
                 "; adb still lists it, so ddp up on its port refuses until adb lets it go"
@@ -510,12 +593,12 @@ pub fn down(args: &mut Args) -> Result<i32> {
         say!("down {} {id}", py::str(&device["platform"]));
     }
     for device in &wanted {
-        if let Some(file) = machine_file(&py::str(&device["device"])) {
+        let file = machine_file(&py::str(&device["device"]));
+        if let Some(file) = file.filter(|file| read_json(file).is_some_and(|entry| entry["pid"] == device["pid"])) {
             let _ = std::fs::remove_file(file);
         }
     }
-    let kept: Vec<Value> = owned.into_iter().filter(|d| !wanted.contains(d)).collect();
-    save_owned(&kept)?;
+    change_owned(|devices| devices.retain(|device| !wanted.contains(device)))?;
     if wanted.iter().any(|d| session["device"] == d["device"]) {
         let _ = std::fs::remove_file(ctx().session_file);
     }
@@ -599,10 +682,12 @@ fn up_ios(base_name: Option<&str>, slim: Option<Option<&str>>) -> Result<Value> 
         }
     }
     let booted = boot_ios(&id).and_then(|()| match &wanted_off {
-        Some(wanted) if persists => slim_booted_ios(&id, wanted).map(|(off, by)| {
-            device["services_off"] = json!(off);
-            device["services_slim"] = json!(wanted.len());
-            device["slim_by"] = json!(by);
+        Some(wanted) if persists => slim_booted_ios(&id, wanted).map(|held| {
+            if let Some((off, by)) = held {
+                device["services_off"] = json!(off);
+                device["services_slim"] = json!(wanted.len());
+                device["slim_by"] = json!(by);
+            }
         }),
         Some(_) => {
             let version = runtime.flatten().map(|(major, minor)| format!("iOS {major}.{minor}"));
@@ -626,12 +711,24 @@ fn up_ios(base_name: Option<&str>, slim: Option<Option<&str>>) -> Result<Value> 
 
 /// How many of `wanted` launchd holds disabled on the booted clone, read back from it, and how they got there. When
 /// the runtime ignored the overrides written before the boot, each missing one goes through launchctl and the clone
-/// boots once more, so the services that already started stop.
-fn slim_booted_ios(id: &str, wanted: &BTreeSet<&str>) -> Result<(usize, &'static str)> {
-    let disabled = launchd_disabled(id)?;
+/// boots once more, so the services that already started stop. None when launchd did not say: the simulator booted, so
+/// it is kept, and how slim it is stays unknown.
+fn slim_booted_ios(id: &str, wanted: &BTreeSet<&str>) -> Result<Option<(usize, &'static str)>> {
+    let held = || {
+        launchd_disabled(id)
+            .inspect_err(|unread| {
+                crate::warn!(
+                    "ddp: {}: {}; {id} runs, and how many background services are off is unknown",
+                    ios_slim::HOOK,
+                    unread.message
+                );
+            })
+            .ok()
+    };
+    let Some(disabled) = held() else { return Ok(None) };
     let missing: Vec<&str> = wanted.iter().copied().filter(|label| !disabled.contains(*label)).collect();
     if missing.is_empty() {
-        return Ok((wanted.len(), "overrides"));
+        return Ok(Some((wanted.len(), "overrides")));
     }
     crate::warn!(
         "ddp: {}: launchd did not take {} of {} overrides written before the boot; turning them off with launchctl and booting again",
@@ -644,8 +741,7 @@ fn slim_booted_ios(id: &str, wanted: &BTreeSet<&str>) -> Result<(usize, &'static
     }
     capture("xcrun", &["simctl", "shutdown", id]);
     boot_ios(id)?;
-    let disabled = launchd_disabled(id)?;
-    Ok((wanted.iter().filter(|label| disabled.contains(**label)).count(), "launchctl"))
+    Ok(held().map(|disabled| (wanted.iter().filter(|label| disabled.contains(**label)).count(), "launchctl")))
 }
 
 /// `ddp doctor`: the overrides file of a booted simulator says what launchd holds. A simulator that never had a
@@ -743,7 +839,7 @@ fn make_ios_base(name: &str) -> Result<(String, String)> {
     if created.code != 0 || id.is_empty() {
         fail!(format!("simctl create failed: {}", created.stderr.trim()), "command_failed");
     }
-    say!(
+    progress!(
         "made the base simulator {name} ({}, iOS {}), booting it once",
         py::str(&iphone["name"]),
         py::str(&runtime["version"])
@@ -927,6 +1023,10 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     };
     let display = if gpu == Some(Gpu::Host) { host_display()? } else { None };
     crate::memory::guard(base_name, u64::from(memory), min_free, clean)?;
+    // Making a base or a snapshot takes a writable boot, beside which the emulator starts no other: a second up waits
+    // here, then finds it made.
+    let preparing = machine_lock(&format!("avd-{base_name}"));
+    let mut remade_quickboot = false;
     if !avd_exists(base_name)? {
         // Only ddp's own base is made on first use: a mistyped --base must not cost a new AVD and a boot.
         if base_name != ANDROID_BASE {
@@ -937,6 +1037,7 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
             );
         }
         make_android_base(base_name, memory, image)?;
+        remade_quickboot = true;
     } else if let Some(asked_level) = image {
         // Silent when the config cannot be read: only a level ddp has read is refused.
         if let Some(base_level) = avd_image_level(base_name).filter(|level| *level != asked_level) {
@@ -985,10 +1086,25 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
             }
         }
     }
-    let port = match port {
-        Some(port) => port,
+    // ddp's own base boots from its quickboot snapshot when no renderer is asked for. Gone (an up removed one the
+    // emulator turned down), it is saved again.
+    let quickboots = base_name == ANDROID_BASE && gpu.is_none() && !cold;
+    if quickboots
+        && !remade_quickboot
+        && avd_folder(base_name).is_some_and(|folder| folder.is_dir())
+        && !has_snapshot(base_name, QUICKBOOT_SNAPSHOT)
+        && avd_runs(base_name) == Some(false)
+    {
+        if let Err(not_made) = save_quickboot(base_name, memory) {
+            crate::warn!("ddp: no quickboot snapshot of {base_name}, so a cold boot: {}", not_made.message);
+        }
+    }
+    drop(preparing);
+    let chosen = match port {
+        Some(number) => Port { number, _held: None },
         None => free_emulator_port()?,
     };
+    let port = chosen.number;
     let serial = format!("emulator-{port}");
     let boot_avd = file_backed_base.as_deref().unwrap_or(base_name);
     let from_a_snapshot = snapshot.is_some() || file_backed_base.is_some();
@@ -1010,7 +1126,8 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     if let Err(died) = wait_android_boot(&serial, &mut emulator) {
         // The emulator 37.3.10 crashed once in qemu (SIGSEGV) on a cold Vulkan boot beside another (mb-g0ub3); a crash
         // is the emulator's, not the guest's, so one more try, said on stderr. An exit with a code is not retried.
-        if !ended_by_signal(&mut emulator) {
+        // Nor is one ddp itself ended, after the boot timeout or without its renderer.
+        if died.code != "emulator_died" || !ended_by_signal(&mut emulator) {
             return Err(died);
         }
         let kept_log = emulator.log_file.with_extension("died.log");
@@ -1026,7 +1143,8 @@ fn up_android(asked: &Asked, port: Option<u16>) -> Result<Value> {
     }
     let said = std::fs::read_to_string(&emulator.log_file).unwrap_or_default();
     let loaded = loaded_snapshot(&said);
-    let expected = snapshot.or(file_backed_base.as_ref().map(|_| QUICKBOOT_SNAPSHOT));
+    let has_quickboot = file_backed_base.is_some() || (quickboots && has_snapshot(base_name, QUICKBOOT_SNAPSHOT));
+    let expected = snapshot.or(has_quickboot.then_some(QUICKBOOT_SNAPSHOT));
     if let Some(name) = expected.filter(|name| loaded.as_deref() != Some(name)) {
         // The emulator turns a snapshot down when it or the driver changed since. Removed, so the next up makes it again.
         if let Some(folder) = avd_folder(boot_avd) {
@@ -1147,17 +1265,18 @@ pub fn can_restart(id: &str) -> bool {
 /// Starts an emulator `ddp up` made again after it died or froze: what is left of the old one is ended, and a new one
 /// boots on the same port, the way the first was asked for. A fresh device: nothing that was installed is on it.
 pub fn restart(id: &str) -> Result<()> {
-    // Two shards can lose their emulators at the same moment, and both rewrite devices.json.
+    // Two shards can lose their emulators at the same moment: one boot at a time.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut owned = owned_devices();
-    let at = owned.iter().position(|device| device["device"] == id && device["platform"] == "android");
+    let old = owned_devices().into_iter().find(|device| device["device"] == id && device["platform"] == "android");
     let port = id.strip_prefix("emulator-").and_then(|port| port.parse::<u16>().ok());
-    let (Some(at), Some(port)) = (at, port) else {
+    let (Some(old), Some(port)) = (old, port) else {
         fail!(format!("{id} is not an emulator ddp up made in {}", ctx().dir.display()), "not_owned");
     };
-    let old = owned[at].clone();
-    capture_within(&adb_path()?, &["-s", id, "emu", "kill"], ADB_PATIENCE);
+    // Once its process is gone, what answers on its serial is another owner's emulator.
+    if emulator_runs(&old) != Some(false) {
+        capture_within(&adb_path()?, &["-s", id, "emu", "kill"], ADB_PATIENCE);
+    }
     end_emulator_process(&old);
     wait_until_port_is_free(port);
     let asked = Asked {
@@ -1191,14 +1310,15 @@ pub fn restart(id: &str) -> Result<()> {
         "keep",
         "wait_network",
         "memory",
+        "file_backed",
+        "port",
         "boot_s",
     ] {
         if !old[key].is_null() {
             fresh[key] = old[key].clone();
         }
     }
-    owned[at] = fresh.clone();
-    save_owned(&owned)?;
+    own(&fresh)?;
     if let Err(no_lease) = crate::lease::take(id, &fresh) {
         crate::warn!("ddp: {id} runs without a lease: {}", no_lease.message);
     }
@@ -1260,6 +1380,14 @@ fn asked_port(port: u16) -> Result<u16> {
             "ddp up without --port takes a free one from 5560"
         );
     }
+    let is_that_background_up = std::env::var_os(BACKGROUND_MARKER).is_some();
+    if !is_that_background_up && ports_starting().contains(&port) {
+        fail!(
+            format!("port {port} is taken: a background up is starting emulator-{port}"),
+            "port_taken",
+            format!("ddp up --join emulator-{port}")
+        );
+    }
     if !port_is_free(&capture(&adb_path()?, &["devices"]).stdout, port) {
         fail!(
             format!("port {port} is taken: emulator-{port} runs, or something listens on {port} or {}", port + 1),
@@ -1270,18 +1398,31 @@ fn asked_port(port: u16) -> Result<u16> {
     Ok(port)
 }
 
-/// The lowest even console port in ddp's range that no emulator holds and nothing listens on (port and port + 1).
 /// Without -lowram the emulator raises a guest under 2560 MB to 2560 ("Increasing RAM size to 2560MB"). -lowram
 /// lifts only that floor: the guest's ro.config.low_ram stays unset, so Android's low-RAM rules stay off.
 fn guest_memory_arguments(guest_mb: u32) -> [String; 3] {
     ["-lowram".to_string(), "-memory".to_string(), guest_mb.to_string()]
 }
 
-fn free_emulator_port() -> Result<u16> {
+/// A console port ddp chose, locked while its emulator starts: another up running now chooses the next one.
+struct Port {
+    number: u16,
+    _held: Option<std::fs::File>,
+}
+
+/// The lowest even console port in ddp's range that no emulator holds, nobody keeps, and nothing listens on (port and
+/// port + 1).
+fn free_emulator_port() -> Result<Port> {
     let attached = capture(&adb_path()?, &["devices"]).stdout;
     // A background up's emulator may not be listed yet: its port is taken all the same.
-    let starting = ports_starting();
-    let free = ANDROID_PORTS.step_by(2).find(|port| port_is_free(&attached, *port) && !starting.contains(port));
+    let taken = [ports_starting(), kept_ports()].concat();
+    let free = ANDROID_PORTS.step_by(2).filter(|port| !taken.contains(port)).find_map(|number| {
+        let held = lock_file(&format!("port-{number}"));
+        if held.as_ref().is_some_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
+            return None;
+        }
+        port_is_free(&attached, number).then_some(Port { number, _held: held })
+    });
     match free {
         Some(port) => Ok(port),
         None => fail!("no free emulator port between 5560 and 5680", "no_port", "ddp down --all"),
@@ -1396,7 +1537,7 @@ fn avd_runs(avd: &str) -> Option<bool> {
     if cfg!(windows) {
         return None;
     }
-    let listed = capture("ps", &["-axo", "args="]);
+    let listed = capture("ps", &["-axww", "-o", "args="]);
     (listed.code == 0).then(|| runs_avd(&listed.stdout, avd))
 }
 
@@ -1421,10 +1562,6 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
     let deadline = Instant::now() + BOOT_PATIENCE;
     let log = emulator.log_file.display().to_string();
     while Instant::now() < deadline {
-        let booted = capture(&adb, &["-s", serial, "shell", "getprop", "sys.boot_completed"]);
-        if booted.stdout.trim() == "1" {
-            return Ok(());
-        }
         if let Ok(Some(status)) = emulator.process.try_wait() {
             let how = status.code().map(|code| format!("exit {code}")).unwrap_or_else(|| "ended by a signal".into());
             emulator.remove_temp_images_once_ended();
@@ -1437,6 +1574,11 @@ fn wait_android_boot(serial: &str, emulator: &mut Emulator) -> Result<()> {
                 "emulator_died",
                 format!("cat {log}")
             );
+        }
+        // Asked only while its own process runs: on a port another emulator won, the serial is that one's.
+        let booted = capture(&adb, &["-s", serial, "shell", "getprop", "sys.boot_completed"]);
+        if booted.stdout.trim() == "1" {
+            return Ok(());
         }
         // Without its renderer the emulator stays up and never boots: no reason to wait the 180 s out.
         if std::fs::read_to_string(&emulator.log_file).is_ok_and(|said| said.contains(NO_RENDERER)) {
@@ -1532,13 +1674,18 @@ fn make_android_base(name: &str, guest_mb: u32, asked_level: Option<u32>) -> Res
         fail!(format!("avdmanager failed: {}", String::from_utf8_lossy(&made.stderr).trim()), "command_failed");
     }
     progress!("made the base AVD {name} ({package}), booting it once for its snapshot");
-    let port = free_emulator_port()?;
-    let serial = format!("emulator-{port}");
-    let mut emulator = start_emulator(name, port, guest_mb, &[], None, None, false)?;
+    save_quickboot(name, guest_mb)
+}
+
+/// Boots the base once, writable, and closes it: the emulator saves its quickboot snapshot while it exits.
+fn save_quickboot(name: &str, guest_mb: u32) -> Result<()> {
+    let chosen = free_emulator_port()?;
+    let serial = format!("emulator-{}", chosen.number);
+    let mut emulator = start_emulator(name, chosen.number, guest_mb, &[], None, None, false)?;
     wait_android_boot(&serial, &mut emulator)?;
     capture(&adb_path()?, &["-s", &serial, "emu", "kill"]);
-    // The emulator writes the snapshot while it exits.
-    wait_until_port_is_free(port);
+    wait_until_port_is_free(chosen.number);
+    wait_for_exit(&mut emulator.process, Duration::from_secs(60));
     Ok(())
 }
 
@@ -1588,7 +1735,8 @@ const SETTLE_BEFORE_SNAPSHOT: Duration = Duration::from_secs(3);
 /// own. Nothing is saved on exit, so the base's own snapshot stays as it is.
 fn make_snapshot(base: &str, gpu: Gpu, name: &str, guest_mb: u32, display: Option<&Display>) -> Result<()> {
     let started = Instant::now();
-    let port = free_emulator_port()?;
+    let chosen = free_emulator_port()?;
+    let port = chosen.number;
     let serial = format!("emulator-{port}");
     let mut arguments = gpu.emulator_arguments(true).to_vec();
     arguments.extend(["-no-snapshot-load", "-no-snapshot-save"]);
@@ -1621,14 +1769,27 @@ fn ready_file_backed_base(
     guest_mb: u32,
     display: Option<&Display>,
 ) -> Result<()> {
-    if has_file_backed_snapshot(renderer_base) {
-        return Ok(());
-    }
     let started = Instant::now();
     if !avd_exists(renderer_base)? {
         copy_avd_config(base, renderer_base)?;
+    } else if !avd_folder(renderer_base).is_some_and(|folder| folder.join(RENDERER_BASE_MARK).exists()) {
+        // Booted writable and saved over on exit: never an AVD somebody else made under that name.
+        fail!(format!("an AVD named {renderer_base} exists and ddp did not make it"), "unknown_base");
     }
-    let port = free_emulator_port()?;
+    let (level, base_level) = (avd_image_level(renderer_base), avd_image_level(base));
+    if let (Some(level), Some(base_level)) = (level, base_level) {
+        if level != base_level {
+            fail!(
+                format!("{renderer_base} is on android-{level} and {base} on android-{base_level}; avdmanager delete avd -n {renderer_base}, and the next up makes it again"),
+                "base_image"
+            );
+        }
+    }
+    if has_file_backed_snapshot(renderer_base) {
+        return Ok(());
+    }
+    let chosen = free_emulator_port()?;
+    let port = chosen.number;
     let serial = format!("emulator-{port}");
     let mut arguments = gpu.emulator_arguments(true).to_vec();
     arguments.push("-no-snapshot-load");
@@ -1649,6 +1810,9 @@ fn ready_file_backed_base(
     Ok(())
 }
 
+/// The file in an AVD's folder that says ddp made it as a renderer's base.
+const RENDERER_BASE_MARK: &str = "ddp-renderer-base";
+
 fn has_file_backed_snapshot(avd: &str) -> bool {
     avd_folder(avd).is_some_and(|folder| folder.join("snapshots").join(QUICKBOOT_SNAPSHOT).join("ram.img").exists())
 }
@@ -1664,6 +1828,7 @@ fn copy_avd_config(base: &str, copy: &str) -> Result<()> {
     let pointer = std::fs::read_to_string(from.with_extension("ini")).map_err(not_copied)?;
     std::fs::create_dir_all(&to).map_err(not_copied)?;
     std::fs::write(to.join("config.ini"), renamed_avd_config(&config, copy)).map_err(not_copied)?;
+    std::fs::write(to.join(RENDERER_BASE_MARK), format!("made by ddp from {base}\n")).map_err(not_copied)?;
     std::fs::write(to.with_extension("ini"), avd_pointer(&pointer, &to, copy)).map_err(not_copied)?;
     Ok(())
 }
@@ -1768,20 +1933,18 @@ fn emulator_runs(device: &Value) -> Option<bool> {
     if cfg!(windows) {
         return None;
     }
-    let listed = capture("ps", &["-p", &pid.to_string(), "-o", "args="]);
+    let listed = capture("ps", &["-ww", "-p", &pid.to_string(), "-o", "args="]);
     let zombie = capture("ps", &["-p", &pid.to_string(), "-o", "stat="]).stdout.trim_start().starts_with('Z');
     Some(listed.stdout.contains(&format!("-port {port}")) && !zombie)
 }
 
-/// The images an emulator holds open in the system's temp folder (`android-<user>/`): the overlays of a read-only
+/// The images an emulator holds open in its own temp folder (`android-<user>/`, nothing else named android-*): the overlays of a read-only
 /// run, about 1 GB on one PC. It removes them when it ends by itself; one that is killed or dies leaves them, and on
 /// a temp folder kept in memory they take that memory.
 fn held_temp_images(pid: u32) -> Vec<PathBuf> {
-    let temp = std::env::temp_dir();
-    let its_own = |file: &PathBuf| {
-        let inside = file.strip_prefix(&temp).ok().and_then(|rest| rest.components().next());
-        inside.is_some_and(|folder| folder.as_os_str().to_string_lossy().starts_with("android-")) && file.is_file()
-    };
+    let user = std::env::var("USER").ok().filter(|user| !user.is_empty()).unwrap_or_else(|| "unknown".into());
+    let temp = std::env::temp_dir().join(format!("android-{user}"));
+    let its_own = |file: &PathBuf| file.starts_with(&temp) && file.is_file();
     let open = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
     open.filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok()).filter(its_own).collect()
 }
@@ -1831,8 +1994,21 @@ fn up_again(device: &Value) -> String {
             command.push_str(&format!(" {option} {value}"));
         }
     }
-    if device["cold"] == true {
-        command.push_str(" --cold");
+    if let Some(memory) = device["memory"].as_u64() {
+        command.push_str(&format!(" --memory {memory}"));
+    }
+    if let Some(keep) = device["keep"].as_str() {
+        command.push_str(&format!(" --keep {keep}"));
+    }
+    for (option, is_on) in [
+        ("--full", device["slim"] != true),
+        ("--cold", device["cold"] == true),
+        ("--file-backed", device["file_backed"] == true),
+        ("--wait-network", device["wait_network"] == true),
+    ] {
+        if is_on {
+            command.push_str(&format!(" {option}"));
+        }
     }
     command
 }
@@ -2310,5 +2486,28 @@ mod tests {
     #[test]
     fn says_nothing_without_a_gles_line() {
         assert_eq!(renderer_in("RenderEngine: skiavk\n"), None);
+    }
+
+    #[test]
+    fn the_step_after_a_lost_emulator_keeps_how_it_was_asked_for() {
+        let lost = json!({"device": "emulator-5560", "base": "pixel36", "gpu": "vulkan", "slim": true, "keep": "browser",
+            "memory": 4096, "file_backed": true, "wait_network": true});
+        assert_eq!(
+            up_again(&lost),
+            "ddp up --platform android --base pixel36 --gpu vulkan --memory 4096 --keep browser --file-backed --wait-network"
+        );
+        assert_eq!(up_again(&json!({"device": "emulator-5560", "slim": true})), "ddp up --platform android");
+        assert_eq!(up_again(&json!({"device": "emulator-5560"})), "ddp up --platform android --full");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_nobody_waited_for_does_not_run() {
+        assert_eq!(process_runs(std::process::id().into()), Some(true));
+        let mut ended = Command::new("true").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(process_runs(ended.id().into()), Some(false), "a zombie");
+        ended.wait().unwrap();
+        assert_eq!(process_runs(ended.id().into()), Some(false), "gone");
     }
 }

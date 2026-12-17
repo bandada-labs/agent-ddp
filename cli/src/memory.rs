@@ -67,7 +67,7 @@ pub fn guard(avd: &str, guest_mb: u64, min_free: Option<&str>, clean: bool) -> R
     let refused = room_for_emulator(
         clean,
         || shortage(needed, &why),
-        || end_idle_gradle_daemons(&idle_gradle_daemons(), |line| crate::warn!("ddp: {line}")),
+        || end_idle_gradle_daemons(&idle_gradle_daemons(), still_idle, |line| crate::warn!("ddp: {line}")),
     );
     let Err((reason, otherwise)) = refused else {
         return Ok(());
@@ -197,6 +197,10 @@ fn idle_gradle_daemons() -> Vec<GradleDaemon> {
         .collect()
 }
 
+fn still_idle(pid: u32) -> bool {
+    idle_gradle_daemons().iter().any(|daemon| daemon.pid == pid)
+}
+
 /// The emulator's own watchdog line when one of its threads stops answering for seconds.
 pub const HUNG_THREAD: &str = "detected a hanging thread";
 
@@ -237,7 +241,7 @@ pub fn clean(_args: &mut Args) -> Result<i32> {
         fail!("ddp clean reads /proc to find what was left behind: Linux only", "not_supported");
     }
     let idle = idle_gradle_daemons();
-    let freed = end_idle_gradle_daemons(&idle, |line| say!("{line}"));
+    let freed = end_idle_gradle_daemons(&idle, still_idle, |line| say!("{line}"));
     let available = available_mb().map(|mb| format!("; {} available now", gigabytes(mb))).unwrap_or_default();
     if idle.is_empty() {
         say!("clean: no idle Gradle daemon{available}");
@@ -262,9 +266,10 @@ impl Freed {
 
 /// Ends each daemon with the signal `gradle --stop` ends it with too (an idle daemon closes its caches and exits),
 /// and tells `report` one line per daemon.
-fn end_idle_gradle_daemons(idle: &[GradleDaemon], report: impl Fn(&str)) -> Freed {
+fn end_idle_gradle_daemons(idle: &[GradleDaemon], still_idle: impl Fn(u32) -> bool, report: impl Fn(&str)) -> Freed {
     let mut freed = Freed { count: 0, resident_mb: 0 };
-    for daemon in idle {
+    // Ending one can take seconds, and a build may have taken the next one meanwhile.
+    for daemon in idle.iter().filter(|daemon| still_idle(daemon.pid)) {
         let process = format!("/proc/{}", daemon.pid);
         capture("kill", &[&daemon.pid.to_string()]);
         let deadline = Instant::now() + STOP_PATIENCE;

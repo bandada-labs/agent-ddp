@@ -5,6 +5,8 @@ use std::path::PathBuf;
 /// Everything any command may be given. A command reads the fields it defined.
 #[derive(Clone, Default)]
 pub struct Args {
+    /// The command's own words, as given: what `up --background` runs again in a process of its own.
+    pub argv: Vec<String>,
     pub command: String,
     pub session: Option<String>,
     pub json: bool,
@@ -248,7 +250,7 @@ pub fn parser() -> Command {
             .arg(opt("gpu", "Android: draw on the graphics card through OpenGL (host) or Vulkan (vulkan), or in software; default: the emulator's own choice").value_parser(["host", "vulkan", "software"]))
             .arg(flag("cold", "Android: boot without a snapshot (slower; for when a snapshot's state is in doubt)"))
             .arg(opt("hwui", "Android: what the apps in the guest draw with (the property debug.hwui.renderer), set after the boot").value_parser(["skiagl", "skiavk"]))
-            .arg(opt("min-free", "Android, Linux: refuse to boot with less memory available than this, in GB (default: the AVD's RAM + 2; 0 for no bar, and no stall bar either)"))
+            .arg(opt("min-free", "Android, Linux: refuse to boot with less memory available than this, in GB (default: the guest's RAM, see --memory, + 2; 0 for no bar, and no stall bar either)"))
             .arg(flag("clean", "Android, Linux: when memory is short, end the Gradle daemons Gradle marked idle (as ddp clean does) and look again; kept for a restart"))
             .arg(flag("slim", "the default, kept for callers that pass it: Android turns the built-in apps off after the boot, iOS the background services from the first boot"))
             .arg(flag("full", "keep the device stock. Android: the built-in apps stay on (search, assistant, messages, Chrome, the dialer...); by default they are turned off after the boot, so their background work does not take CPU from the tests. iOS: about 175 background services stay on (Siri, widgets, iCloud, Spotlight...); by default they are off from the first boot (simslim measured 4.0 GB down to 0.9 GB per simulator)").conflicts_with("slim"))
@@ -589,7 +591,8 @@ fn number<T: Clone + Send + Sync + 'static>(matches: &ArgMatches, id: &str) -> O
 
 /// Parses argv (without the program name). Err holds clap's message and exit code.
 pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
-    let mut argv = argv.to_vec();
+    let given = argv.to_vec();
+    let mut argv = given.clone();
     if argv.len() >= 2 && argv[0] == "time" && argv[1] == "seek" {
         argv.insert(2, "--".into()); // so a rewind like `seek -400ms` is a value, not a flag
     }
@@ -598,6 +601,7 @@ pub fn parse(argv: &[String]) -> Result<Args, clap::Error> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let between = strings(m, "between");
     Ok(Args {
+        argv: given,
         command: command.to_string(),
         session: string(m, "session").or_else(|| env("DDP_SESSION")),
         json: boolean(m, "json"),

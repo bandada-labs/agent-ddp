@@ -35,12 +35,19 @@ impl Case {
     }
 }
 
+/// XML 1.0 has no way to write most control characters, not even escaped: one in a message (a terminal colour, a NUL)
+/// makes a parser turn the whole report down.
+fn allowed(text: &str) -> String {
+    let is_allowed = |c: char| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..);
+    text.chars().map(|c| if is_allowed(c) { c } else { '\u{FFFD}' }).collect()
+}
+
 fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    allowed(text).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 pub fn quote_attribute(text: &str) -> String {
-    let escaped = text
+    let escaped = allowed(text)
         .replace('&', "&amp;")
         .replace('>', "&gt;")
         .replace('<', "&lt;")
@@ -151,5 +158,11 @@ mod tests {
         ), "{xml}");
         assert!(xml.contains("<testcase name=\"three\"><error message=\"the process died\"/></testcase>"), "{xml}");
         assert!(xml.contains("<testcase name=\"four\"><skipped/></testcase>"), "{xml}");
+    }
+
+    #[test]
+    fn characters_xml_cannot_hold_do_not_break_the_report() {
+        assert_eq!(escape_text("\u{1b}[31mred\u{0} & 1 < 2\tok"), "\u{FFFD}[31mred\u{FFFD} &amp; 1 &lt; 2\tok");
+        assert_eq!(quote_attribute("a\u{1b}b\n"), "\"a\u{FFFD}b&#10;\"");
     }
 }

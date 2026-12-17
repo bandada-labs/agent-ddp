@@ -111,6 +111,8 @@ const MCP_PROFILES: [(&str, &[&str]); 3] = [
             "video",
             "double-tap",
             "long-press",
+            "toggle",
+            "activate",
             "set",
             "biometric",
             "permission",

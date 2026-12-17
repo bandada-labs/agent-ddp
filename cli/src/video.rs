@@ -12,7 +12,6 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a recorder gets to say it started, and to end and write its file once asked.
@@ -21,6 +20,9 @@ const RECORDER_WAIT: Duration = Duration::from_secs(15);
 const DOT_AFTER_MS: f64 = 300.0;
 /// The most points one stroke keeps for its path in the video: ffmpeg gets one expression per stroke.
 const STROKE_POINTS: usize = 24;
+/// The most bytes of drawing instructions ffmpeg gets: they are one argument, and Linux takes 128 KB in one, Windows
+/// 32 KB on the whole command line. With many strokes each keeps fewer points.
+const FILTER_BYTES: usize = if cfg!(windows) { 24_000 } else { 100_000 };
 /// screenrecord's last --verbose line before its first frame.
 const ANDROID_STARTED: &str = "Content area is";
 /// Android's screenrecord stops by itself after 3 minutes.
@@ -42,14 +44,13 @@ fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
-/// The recording this process writes touches for, read once.
-fn recording() -> Option<&'static Value> {
-    static RECORDING: OnceLock<Option<Value>> = OnceLock::new();
-    RECORDING.get_or_init(|| read_json(&state_file())).as_ref()
+/// The recording this touch belongs to, read at each touch: `ddp mcp` and `ddp batch` start and stop one between two
+/// touches of the same process. None for a touch on another device.
+fn recording(device: &Value) -> Option<Value> {
+    read_json(&state_file()).filter(|state| state["device"] == *device && state["stopped_ms"].is_null())
 }
 
-fn log(events: &[Value]) {
-    let Some(recording) = recording() else { return };
+fn log(recording: &Value, events: &[Value]) {
     let started = recording["started_ms"].as_f64().unwrap_or(0.0);
     let Ok(mut file) = OpenOptions::new().create(true).append(true).open(touches_file()) else { return };
     for event in events {
@@ -69,10 +70,11 @@ fn point(value: &Value) -> (f64, f64) {
 
 /// What a touch request to the library or to ddp's Android runner will do, as finger events from now on: the library
 /// moves the finger as asked, the runner plays a whole gesture whose times the request names.
-pub fn requested(method: &str, params: &Value) {
-    if recording().is_none() {
+pub fn requested(device: &Value, method: &str, params: &Value) {
+    if !method.starts_with("input.") {
         return;
     }
+    let Some(recording) = recording(device) else { return };
     let t = now_ms();
     let at = point(params);
     let events = match method {
@@ -116,14 +118,14 @@ pub fn requested(method: &str, params: &Value) {
         }
         _ => return,
     };
-    log(&events);
+    log(&recording, &events);
 }
 
 /// One finger event on the iOS simulator, as ddp sends it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn finger(phase: &str, at: (f64, f64)) {
-    if recording().is_some() {
-        log(&[event(now_ms(), 0, phase, at)]);
+pub fn finger(device: &str, phase: &str, at: (f64, f64)) {
+    if let Some(recording) = recording(&json!(device)) {
+        log(&recording, &[event(now_ms(), 0, phase, at)]);
     }
 }
 
@@ -247,14 +249,22 @@ fn running(pid: u32) -> bool {
 }
 
 fn stop(args: &Args) -> Result<i32> {
-    let Some(state) = read_json(&state_file()) else {
+    let Some(mut state) = read_json(&state_file()) else {
         fail!("no video is recording", "not_recording", "ddp video start");
     };
     let out = PathBuf::from(&args.out);
     let device = crate::py::str(&state["device"]);
     let pid = state["pid"].as_u64().unwrap_or(0) as u32;
-    let seconds = (now_ms() - state["started_ms"].as_f64().unwrap_or(0.0)) / 1000.0;
-    let raw = if state["platform"] == "ios" {
+    let ended_ms = state["stopped_ms"].as_f64().unwrap_or_else(now_ms);
+    let seconds = (ended_ms - state["started_ms"].as_f64().unwrap_or(0.0)) / 1000.0;
+    if let Some(folder) = out.parent() {
+        std::fs::create_dir_all(folder).map_err(io)?;
+    }
+    let already_here = state["stopped_ms"].is_number().then(|| PathBuf::from(crate::py::str(&state["raw"])));
+    let raw = if let Some(raw) = already_here {
+        // A stop that could not write its file ended the recorder and left the video here.
+        raw
+    } else if state["platform"] == "ios" {
         stop_local(pid);
         wait_until(|| !running(pid));
         PathBuf::from(crate::py::str(&state["raw"]))
@@ -272,21 +282,36 @@ fn stop(args: &Args) -> Result<i32> {
         let raw = ctx().dir.join("video-raw.mp4");
         let remote = crate::py::str(&state["remote"]);
         let pulled = on_device(&["pull", &remote, &raw.to_string_lossy()]);
-        let _ = on_device(&["shell", "rm", "-f", &remote]);
         if !pulled.is_ok_and(|o| o.status.success()) {
             let _ = std::fs::remove_file(state_file());
-            fail!(format!("could not copy the video from {device}"), "not_found", "ddp video start, then again");
+            fail!(
+                format!("could not copy the video from {device}; it is still there at {remote}"),
+                "not_found",
+                format!("adb -s {device} pull {remote}")
+            );
         }
+        let _ = on_device(&["shell", "rm", "-f", &remote]);
         raw
     };
-    let _ = std::fs::remove_file(state_file());
     if !raw.exists() {
+        let _ = std::fs::remove_file(state_file());
         fail!(
             "the recorder wrote no video",
             "not_found",
             format!("look at {}", ctx().dir.join("video-recorder.err").display())
         );
     }
+    // Kept until the file is written: another stop, to a place that can be written, finds the video.
+    state["raw"] = json!(raw);
+    state["stopped_ms"] = json!(ended_ms);
+    write_file(&state_file(), crate::py::dumps(&state))?;
+    let unwritten = |error: std::io::Error| {
+        failure(
+            format!("could not write {}: {error}; the video is in {}", out.display(), raw.display()),
+            "io",
+            Some("ddp video stop <a file you can write>"),
+        )
+    };
     let touches: Vec<Value> = std::fs::read_to_string(touches_file())
         .unwrap_or_default()
         .lines()
@@ -300,23 +325,38 @@ fn stop(args: &Args) -> Result<i32> {
     };
     let drawn = match (strokes.is_empty(), which("ffmpeg")) {
         (true, _) => {
-            std::fs::rename(&raw, &out).or_else(|_| std::fs::copy(&raw, &out).map(|_| ())).map_err(io)?;
+            std::fs::rename(&raw, &out).or_else(|_| std::fs::copy(&raw, &out).map(|_| ())).map_err(unwritten)?;
             "no touches by ddp".to_string()
         }
         (false, None) => {
-            std::fs::rename(&raw, &out).or_else(|_| std::fs::copy(&raw, &out).map(|_| ())).map_err(io)?;
+            std::fs::rename(&raw, &out).or_else(|_| std::fs::copy(&raw, &out).map(|_| ())).map_err(unwritten)?;
             warn!("{} not drawn: ffmpeg is not on PATH", touches_count(strokes.len()));
             format!("{} not drawn (no ffmpeg)", touches_count(strokes.len()))
         }
         (false, Some(ffmpeg)) => {
-            draw(&ffmpeg, &raw, &out, &strokes)?;
-            let _ = std::fs::remove_file(&raw);
+            let undrawn = draw(&ffmpeg, &raw, &out, strokes.clone());
+            if let Some(why) = undrawn {
+                std::fs::copy(&raw, &out).map_err(unwritten)?;
+                forget(&raw);
+                fail!(
+                    format!("ffmpeg could not draw the touches, the video is saved without them: {why}"),
+                    "ffmpeg_failed",
+                    format!("ffplay {}", out.display())
+                );
+            }
             format!("{} drawn", touches_count(strokes.len()))
         }
     };
-    let _ = std::fs::remove_file(touches_file());
+    forget(&raw);
     say!("video of {device} in {}: {:.1}s, {drawn}{limit}", out.display(), seconds);
     Ok(0)
+}
+
+/// The recording is over and its file written: nothing of it is kept.
+fn forget(raw: &Path) {
+    for file in [raw, &touches_file(), &state_file()] {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 fn touches_count(count: usize) -> String {
@@ -331,7 +371,7 @@ fn wait_until(done: impl Fn() -> bool) {
 }
 
 /// One finger from down to up: its times in seconds from the video's start and its places in the video's pixels.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Stroke {
     pub points: Vec<(f64, f64, f64)>,
 }
@@ -354,7 +394,7 @@ pub fn strokes(touches: &[Value], scale: f64) -> Vec<Stroke> {
             "up" => {
                 if let Some(mut points) = open[finger].take() {
                     points.push(at);
-                    done.push(Stroke { points: thinned(points) });
+                    done.push(Stroke { points: thinned(points, STROKE_POINTS) });
                 }
             }
             _ => {}
@@ -364,12 +404,12 @@ pub fn strokes(touches: &[Value], scale: f64) -> Vec<Stroke> {
     done
 }
 
-fn thinned(points: Vec<(f64, f64, f64)>) -> Vec<(f64, f64, f64)> {
-    if points.len() <= STROKE_POINTS {
+fn thinned(points: Vec<(f64, f64, f64)>, most: usize) -> Vec<(f64, f64, f64)> {
+    if points.len() <= most {
         return points;
     }
     let last = points.len() - 1;
-    (0..STROKE_POINTS).map(|index| points[index * last / (STROKE_POINTS - 1)]).collect()
+    (0..most).map(|index| points[index * last / (most - 1)]).collect()
 }
 
 /// ffmpeg's expression for one coordinate of a stroke at time `t`: straight between its points.
@@ -390,10 +430,23 @@ pub fn along(points: &[(f64, f64, f64)], coordinate: impl Fn(&(f64, f64, f64)) -
     expression
 }
 
-/// Draws a white dot with a dark rim for each stroke (seen on a light screen and a dark one), following it from down
-/// until a little after up.
-fn draw(ffmpeg: &str, raw: &Path, out: &Path, strokes: &[Stroke]) -> Result<()> {
-    let height = probe_height(raw).unwrap_or(2400.0);
+/// ffmpeg's instructions for the strokes, each with as many points as fit in `FILTER_BYTES`, and the name of the last
+/// picture in them.
+fn fitting_filter(height: f64, mut strokes: Vec<Stroke>) -> (String, String) {
+    let mut most = STROKE_POINTS;
+    loop {
+        let (filter, last) = filter(height, &strokes);
+        if filter.len() <= FILTER_BYTES || most <= 2 {
+            return (filter, last);
+        }
+        most /= 2;
+        strokes = strokes.into_iter().map(|stroke| Stroke { points: thinned(stroke.points, most.max(2)) }).collect();
+    }
+}
+
+/// A white dot with a dark rim for each stroke (seen on a light screen and a dark one), following it from down until a
+/// little after up.
+fn filter(height: f64, strokes: &[Stroke]) -> (String, String) {
     let size = (height * 0.045).round().max(24.0) as u32;
     let half = size as f64 / 2.0;
     let shade = format!("if(gt(hypot(X-{half},Y-{half}),{:.1}),40,255)", half * 0.78);
@@ -418,6 +471,12 @@ fn draw(ffmpeg: &str, raw: &Path, out: &Path, strokes: &[Stroke]) -> Result<()> 
         last = next;
     }
     filter.pop();
+    (filter, last)
+}
+
+/// Writes the video with the strokes drawn. Why not, when ffmpeg could not.
+fn draw(ffmpeg: &str, raw: &Path, out: &Path, strokes: Vec<Stroke>) -> Option<String> {
+    let (filter, last) = fitting_filter(probe_height(raw).unwrap_or(2400.0), strokes);
     let output = Command::new(ffmpeg)
         .args(["-y", "-v", "error", "-i"])
         .arg(raw)
@@ -434,20 +493,12 @@ fn draw(ffmpeg: &str, raw: &Path, out: &Path, strokes: &[Stroke]) -> Result<()> 
             "yuv420p",
         ])
         .arg(out)
-        .output()
-        .map_err(io)?;
-    if !output.status.success() {
-        std::fs::copy(raw, out).map_err(io)?;
-        fail!(
-            format!(
-                "ffmpeg could not draw the touches, the video is saved without them: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-            "ffmpeg_failed",
-            format!("ffplay {}", out.display())
-        );
+        .output();
+    match output {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+        Err(error) => Some(error.to_string()),
     }
-    Ok(())
 }
 
 fn probe_height(raw: &Path) -> Option<f64> {
@@ -461,7 +512,7 @@ fn probe_height(raw: &Path) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{along, strokes};
+    use super::*;
     use serde_json::json;
 
     #[test]
@@ -494,5 +545,16 @@ mod tests {
     fn a_stroke_moves_straight_between_its_points() {
         let x = along(&[(1.0, 10.0, 0.0), (2.0, 30.0, 0.0)], |p| p.1);
         assert_eq!(x, "if(lt(t,2.000),10.0+(20.0)*(t-1.000)/1.000,30.0)");
+    }
+
+    #[test]
+    fn many_long_strokes_still_fit_in_one_argument() {
+        let stroke = |start: f64| Stroke {
+            points: (0..STROKE_POINTS).map(|i| (start + i as f64 * 0.1, 1000.0 + i as f64, 2000.0)).collect(),
+        };
+        let one = fitting_filter(2400.0, vec![stroke(0.0)]).0;
+        assert_eq!(one.matches("lt(t,").count(), 2 * (STROKE_POINTS - 1), "a single stroke keeps its points");
+        let (many, last) = fitting_filter(2400.0, (0..120).map(|i| stroke(i as f64)).collect());
+        assert!(many.len() <= FILTER_BYTES && last == "v119", "{} bytes, {last}", many.len());
     }
 }

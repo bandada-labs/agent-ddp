@@ -1,5 +1,5 @@
 //! Walks: a task done step by step on the app, kept as a file. `walk start "<task>"` opens one; while it is open every
-//! action (tap, double-tap, long-press, swipe, drag, type, press) is a step with what it touched, what changed and a
+//! action (tap, toggle, double-tap, long-press, swipe, drag, type, press) is a step with what it touched, what changed and a
 //! screenshot; `walk expect <element>` adds a check; `walk end pass|fail` closes it with one line per step.
 //! `walk replay` does the steps again with no model: each target is found again by its id or label, never by its old
 //! pixels, and a replay fails only when a target or an expected element is not on screen. ddp calls no model: the
@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The commands that are steps.
-const ACTIONS: [&str; 10] =
-    ["tap", "double-tap", "long-press", "activate", "swipe", "drag", "pinch", "type", "press", "scroll"];
+const ACTIONS: [&str; 11] =
+    ["tap", "toggle", "double-tap", "long-press", "activate", "swipe", "drag", "pinch", "type", "press", "scroll"];
 /// How long a replay waits for a target or an expected element to show: the step before may still be moving, or
 /// waiting on the network.
 const FIND_WAIT: Duration = Duration::from_millis(5000);
@@ -377,10 +377,17 @@ fn list() -> Result<i32> {
     Ok(0)
 }
 
+/// Where a walked place is now, and the key of the element found there.
+#[derive(Debug, PartialEq)]
+struct Found {
+    at: (f64, f64),
+    key: Option<String>,
+}
+
 /// The element a walked place points at now: the same id, else the same label; on the same platform the one nearest
 /// to where it was and not much bigger or smaller. A place that was only a point, with nothing seen there, is found
 /// again only on the same platform and screen. None when nothing fits: the replay says the target is gone.
-fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<(f64, f64)> {
+fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<Found> {
     let seen = &place["seen"];
     let given = py::str(&place["given"]);
     let text = |field: &str| seen[field].as_str().filter(|t| !t.is_empty());
@@ -396,7 +403,7 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
     let at = place["at"].as_array().map(|a| (crate::py::f(&a[0]), crate::py::f(&a[1])));
     if seen.is_null() {
         // A point with no element under it: the same pixels mean the same place only on the same screen.
-        return if same_platform { at } else { None };
+        return at.filter(|_| same_platform).map(|at| Found { at, key: None });
     }
     let [sx, sy, sw, sh] = crate::model::rect(&seen["frame"]);
     if same_platform && sw * sh > 0.0 {
@@ -415,7 +422,7 @@ fn find_again(place: &Value, elements: &[Value], same_platform: bool) -> Option<
         Some((ax, ay)) if sw > 0.0 && sh > 0.0 => (((ax - sx) / sw).clamp(0.0, 1.0), ((ay - sy) / sh).clamp(0.0, 1.0)),
         _ => (0.5, 0.5),
     };
-    Some((x + w * share_x, y + h * share_y))
+    Some(Found { at: (x + w * share_x, y + h * share_y), key: Some(element_key(element)) })
 }
 
 fn distance(element: &Value, (x, y): (f64, f64)) -> f64 {
@@ -578,9 +585,13 @@ fn replay(args: &Args) -> Result<i32> {
         let command = py::str(&step["command"]);
         let places: Vec<Value> = step["places"].as_array().cloned().unwrap_or_default();
         let mut points = Vec::new();
+        let mut keys = Vec::new();
         for place in &places {
             match wait_for(&target, |elements| find_again(place, elements, same_platform))? {
-                Some((x, y)) => points.push(format!("{x:.1},{y:.1}")),
+                Some(Found { at: (x, y), key }) => {
+                    points.push(format!("{x:.1},{y:.1}"));
+                    keys.push(key);
+                }
                 None => {
                     failed = Some(format!(
                         "step {number}, {command} {}: not on screen after {}s",
@@ -615,16 +626,24 @@ fn replay(args: &Args) -> Result<i32> {
                 }
             }
             "press" => argv.push(py::str(&step["key"])),
-            // activate takes an element, never a point: the one seen, by its label or id, found again above.
+            // These take an element, never a point: the one found again above, by its own key, since its label may
+            // name several.
+            "toggle" => {
+                argv.push(keys.first().cloned().flatten().unwrap_or_default());
+                argv.push(py::str(&step["to"]));
+            }
             "activate" => {
-                let seen = &places.first().map(|place| place["seen"].clone()).unwrap_or_default();
-                argv.push(seen["label"].as_str().or(seen["id"].as_str()).map(str::to_string).unwrap_or_default());
+                argv.push(keys.first().cloned().flatten().unwrap_or_default());
                 if let Some(action) = step["action"].as_str() {
                     argv.extend(["--action".into(), action.into()]);
                 }
             }
             "pinch" => {
-                argv.extend(points.iter().take(1).cloned());
+                // The gap between the fingers comes from the element, so a pinch on one goes to it by key. A pinch on
+                // a point stays on the point.
+                let on_a_point = places.first().is_some_and(|p| crate::hit::point(&py::str(&p["given"])).is_some());
+                let key = keys.first().cloned().flatten().filter(|_| !on_a_point);
+                argv.extend(key.or_else(|| points.first().cloned()));
                 argv.extend(["--scale".into(), py::str(&step["scale"])]);
             }
             "swipe" | "drag" => {

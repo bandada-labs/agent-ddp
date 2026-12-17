@@ -70,7 +70,7 @@ impl Control {
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        crate::video::requested(method, &params);
+        crate::video::requested(&self.session["device"], method, &params);
         self.send(&json!({"id": id, "method": method, "params": params}))?;
         loop {
             let Some(message) = self.read_message()? else {

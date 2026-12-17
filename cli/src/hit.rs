@@ -58,7 +58,7 @@ pub fn tap(args: &mut Args) -> Result<i32> {
         return Ok(0);
     }
     let window = window_size(&before.header);
-    let (hit, moving) = wait_until_tappable(&mut control, "tap", &key, &element, window)?;
+    let (hit, moving) = wait_until_tappable(&mut control, &format!("tap {key}"), &key, &element, window)?;
     let (x, y) = (f(&hit["point"][0]), f(&hit["point"][1]));
     // Two frames a little apart, so a clock that ticks every frame shows as busy.
     std::thread::sleep(Duration::from_millis(BUSY_SAMPLE_MS).saturating_sub(started.elapsed()));
@@ -112,7 +112,14 @@ pub fn toggle(args: &mut Args) -> Result<i32> {
             format!("ddp tap {key}, then ddp tree --id {control_key}")
         );
     };
+    // In a walk this is a step whether or not a touch was needed: a replay may find it the other way.
+    let walked = |at: (f64, f64)| {
+        let place = (key.clone(), at, Some(seen(&element)));
+        note(&py::str(&session["platform"]), vec![place], &[], json!({"to": on_off(wanted)}));
+    };
     if now == wanted {
+        let [x, y, w, h] = rect(&element["frame"]);
+        walked((x + w / 2.0, y + h / 2.0));
         say!("{shown} is already {}", on_off(wanted));
         return Ok(0);
     }
@@ -124,7 +131,8 @@ pub fn toggle(args: &mut Args) -> Result<i32> {
         );
     }
     let mut link = open(&session)?;
-    let (hit, _) = wait_until_tappable(&mut link, "toggle", &control_key, &control, window_size(&before.header))?;
+    let again = format!("toggle {control_key} {}", on_off(wanted));
+    let (hit, _) = wait_until_tappable(&mut link, &again, &control_key, &control, window_size(&before.header))?;
     let at = (f(&hit["point"][0]), f(&hit["point"][1]));
     // A switch on the iOS 27 simulator ignores a touch that lifts at once (12-11, sample); a held one turns it. Under
     // Android's long-press time, so there it is still a tap.
@@ -136,6 +144,7 @@ pub fn toggle(args: &mut Args) -> Result<i32> {
     loop {
         let reported = frame_now(&session)?.element(&control_key).map(|e| e["checked"].clone());
         if reported.as_ref().and_then(Value::as_bool) == Some(wanted) {
+            walked(at);
             say!(
                 "turned {shown} {} at ({:.0}, {:.0}); the app reports it {}",
                 on_off(wanted),
@@ -147,7 +156,17 @@ pub fn toggle(args: &mut Args) -> Result<i32> {
         }
         if Instant::now() >= deadline {
             let still = match reported {
-                None => "it is gone from the screen".to_string(),
+                // A row that leaves its list when ticked: the app may well have taken the touch.
+                None => fail!(
+                    format!(
+                        "tapped {shown} at ({:.0}, {:.0}) and it left the screen, so whether it is {} is unknown",
+                        at.0,
+                        at.1,
+                        on_off(wanted)
+                    ),
+                    "state_unknown",
+                    "ddp tree -i"
+                ),
                 Some(Value::Bool(state)) => format!("the app still reports it {}", on_off(state)),
                 Some(other) => format!("the app reports it {}", py::str(&other)),
             };
@@ -302,10 +321,11 @@ fn swipe_toward([x, y, w, h]: [f64; 4], (width, height): (f64, f64)) -> String {
 /// Asks the app until the element holds still, is enabled and has a point a touch reaches, or the wait is over.
 /// Returns the hit and whether the element was still moving when the wait ran out. `window` is the window's size:
 /// an element with no part inside it is refused, whatever the app's hit test says of points past the edge (the
-/// Android library up to 0.5.0 took a panned window's content above the screen as reachable).
+/// Android library up to 0.5.0 took a panned window's content above the screen as reachable). `again` is the command
+/// to offer once the element takes a touch.
 fn wait_until_tappable(
     control: &mut crate::control::Control,
-    command: &str,
+    again: &str,
     key: &str,
     element: &Value,
     window: Option<(f64, f64)>,
@@ -339,7 +359,7 @@ fn wait_until_tappable(
                 return Err(failure(
                     format!("{key} is off screen at [{x:.0},{y:.0} {w:.0}x{h:.0}]: bring it into view first"),
                     "off_screen",
-                    Some(&format!("{}, then ddp {command} {key}", swipe_toward(now, window))),
+                    Some(&format!("{}, then ddp {again}", swipe_toward(now, window))),
                 ));
             }
             let reason = text(&hit, "reason");
@@ -347,7 +367,11 @@ fn wait_until_tappable(
                 // Only an accessibility action takes it (a Compose `semantics { onClick }`, a SwiftUI `allowsHitTesting(false)`):
                 // pressed without a touch.
                 "" | "untouchable" => format!("ddp activate {key}, or ddp check tappable"),
-                _ => format!("ddp check tappable, or ddp {command} {key} --force to touch it anyway"),
+                // toggle reads the state back, so it has no --force: a forced touch is tap's.
+                _ if again.starts_with("toggle ") => {
+                    format!("ddp check tappable, or ddp tap {key} --force to touch it anyway")
+                }
+                _ => format!("ddp check tappable, or ddp {again} --force to touch it anyway"),
             };
             let message = if reason == "disabled" {
                 format!("{key} is disabled")
@@ -656,8 +680,13 @@ pub fn gesture(args: &mut Args) -> Result<i32> {
     // A press on an element waits, like tap, until the app's hit test says a touch reaches it, and goes where it does.
     let from = match (&gesture[..], frame.named(&from_text)) {
         ("double-tap" | "long-press", Some(element)) if !args.force => {
-            let (hit, _) =
-                wait_until_tappable(&mut control, &gesture, &from_text, element, window_size(&before.header))?;
+            let (hit, _) = wait_until_tappable(
+                &mut control,
+                &format!("{gesture} {from_text}"),
+                &from_text,
+                element,
+                window_size(&before.header),
+            )?;
             (f(&hit["point"][0]), f(&hit["point"][1]))
         }
         _ => from,
@@ -763,7 +792,21 @@ pub fn scroll(args: &Args, session: &Value) -> Result<i32> {
     let area = |frame: &Frame| -> Result<[f64; 4]> {
         match &within {
             Some(within) => match frame.named(within) {
-                Some(element) => Ok(rect(&element["frame"])),
+                Some(element) => {
+                    // The part on screen: a sheet half open or a list cut by its parent has the rest of its frame
+                    // where no finger lands.
+                    let whole = rect(&element["frame"]);
+                    let shown = if element["visible"].is_array() { rect(&element["visible"]) } else { whole };
+                    let in_window = overlap(overlap(whole, shown), [0.0, 0.0, window.0, window.1]);
+                    if in_window[2] <= 0.0 || in_window[3] <= 0.0 {
+                        fail!(
+                            format!("{within} is off screen: bring it into view first"),
+                            "off_screen",
+                            format!("{}, then scroll in it", swipe_toward(whole, window))
+                        );
+                    }
+                    Ok(in_window)
+                }
                 None => Err(missing_element(frame, within, "ddp tree -i")),
             },
             None => Ok([0.0, 0.0, window.0, window.1]),
@@ -825,6 +868,12 @@ pub fn scroll(args: &Args, session: &Value) -> Result<i32> {
         settled = after;
     }
     fail!(format!("no '{target}' after {MAX_SCROLLS} scrolls {direction}"), "not_found", "ddp tree -i")
+}
+
+/// What two frames share; a width or height of 0 when they share nothing.
+fn overlap([ax, ay, aw, ah]: [f64; 4], [bx, by, bw, bh]: [f64; 4]) -> [f64; 4] {
+    let (x, y) = (ax.max(bx), ay.max(by));
+    [x, y, ((ax + aw).min(bx + bw) - x).max(0.0), ((ay + ah).min(by + bh) - y).max(0.0)]
 }
 
 /// One slow finger across the middle of `area`, held still before it lets go, so the content does not fling.

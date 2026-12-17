@@ -91,7 +91,8 @@ fn in_callers_words(next: &str, name: &str) -> String {
     let mut out = String::with_capacity(next.len());
     let mut rest = next;
     while let Some(at) = rest.find("ddp ") {
-        let starts_word = rest[..at].chars().last().is_none_or(|before| before.is_whitespace() || before == '`');
+        let starts_word =
+            rest[..at].chars().last().is_none_or(|before| before.is_whitespace() || before == '`' || before == '(');
         out.push_str(&rest[..at]);
         out.push_str(if starts_word { name } else { "ddp" });
         rest = &rest[at + "ddp".len()..];

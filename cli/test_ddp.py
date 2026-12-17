@@ -439,6 +439,7 @@ class FakeApp:
         self.touches, self.runner, self.saved, self.hide_save, self.rows = [], [], False, False, False
         self.locked, self.menu, self.windows, self.modal = False, False, False, False
         self.scrolls, self.save_late, self.late_id, self.status = False, 0, False, False
+        self.canvas = False
         self.panned = False
         # A settings row with its switch inside (None: not on screen), a checkbox neither on nor off, and a switch
         # whose touch the app ignores.
@@ -585,7 +586,7 @@ class FakeApp:
                     # The click action of the element the runner finds at that frame: Save has one, Off has none.
                     self.runner.append((method, params))
                     # Save also has an app's own action, Rename, and a long press.
-                    actions = ["activate", "long-press", "Rename"] if params.get("label") == "Save" else []
+                    actions = ["activate", "long-press", "Rename"] if params.get("label") in ("Save", "Delete") else []
                     has_action = params.get("action", "activate") in actions
                     self.saved = self.saved or has_action
                     result = {"action": has_action, "done": has_action, "actions": actions}
@@ -594,6 +595,8 @@ class FakeApp:
                     if self.late_id and self.saved:
                         # The app names it a moment later: the key changes, what a person sees does not.
                         shown[0]["id"] = "off"
+                    if self.canvas:
+                        shown.append({"type": "View", "label": "Canvas", "frame": [0, 0, 1080, 2000]})
                     if self.scrolls:
                         # Below the fold: the app holds it, the user can't see it. After Save the screen scrolls: Off
                         # goes out of view the same way, which is a move, not "gone".
@@ -831,7 +834,16 @@ with tempfile.TemporaryDirectory() as directory:
     stuck = ddp_in(directory, "toggle", "notify", "on")
     assert stuck.returncode == 1 and "the app still reports it off after 2000ms" in stuck.stderr and "turned" not in stuck.stdout, \
         stuck.stdout + stuck.stderr
-    app.notify, app.notify_stuck = None, False
+    app.notify, app.notify_stuck = False, False
+    # A toggle is a step of an open walk, and its replay sets the switch again by name.
+    assert ddp_in(directory, "walk", "start", "Switch it on").returncode == 0
+    assert ddp_in(directory, "toggle", "Notifications", "on").returncode == 0
+    switched = ddp_in(directory, "walk", "end", "pass")
+    assert "walk switch-it-on: PASS, 1 steps" in switched.stdout, switched.stdout + switched.stderr
+    app.notify = False
+    switched_again = ddp_in(directory, "walk", "replay", "switch-it-on")
+    assert switched_again.returncode == 0 and app.notify is True, switched_again.stdout + switched_again.stderr
+    app.notify = None
     # clock: refused until the app runs ddp's clock library, then each change is what the app itself reads back.
     clock_home = {"HOME": str(Path(directory, "clock-home"))}
     unloaded = ddp_in(directory, "clock", "freeze", env=clock_home)
@@ -1009,6 +1021,7 @@ with tempfile.TemporaryDirectory() as directory:
     adb_log = Path(directory, "adb.log")
     fake_adb.write_text(f"#!/bin/sh\necho \"$*\" >> {adb_log}\n"
                         "if [ \"$1\" = devices ]; then printf 'List of devices attached\\nrunner-fake\\tdevice\\n'; exit 0; fi\n"
+                        "if [ \"$3\" = pull ]; then printf 'a video' > \"$5\"; exit 0; fi\n"
                         f"if [ \"$3\" = exec-out ]; then cat {Path(directory, 'screen.png')} 2>/dev/null || printf 'PNG bytes'; exit 0; fi\n"
                         "if [ \"$7\" = android.permission.NOPE ]; then printf \"Exception occurred while executing 'grant':\\njava.lang.SecurityException: Package other has not requested permission android.permission.NOPE\\n\\tat com.android.server.pm\\n\" >&2; exit 255; fi\n"
                         "if [ \"$4\" = cmd ]; then echo 'other/.Main'; exit 0; fi\n"
@@ -1207,6 +1220,23 @@ with tempfile.TemporaryDirectory() as directory:
     assert gestures.returncode == 0, gestures.stdout + gestures.stderr
     assert app.runner == [("input.drag", {"from": {"x": 0, "y": 0}, "to": {"x": 100, "y": 0}, "ms": 600, "hold": 500, "through": [{"x": 110, "y": 60}]}),
                           ("input.pinch", {"x": 110, "y": 60, "from": 64, "to": 32, "ms": 300})], app.runner
+    # A pinch on an element replays on that element, whatever larger one lies under the same point.
+    app.canvas = True
+    assert ddp_in(directory, "walk", "start", "Zoom", "--device", "runner-fake", env=host).returncode == 0
+    ddp_in(directory, "pinch", "Save", "--scale", "0.5", "--device", "runner-fake", env=host)
+    assert ddp_in(directory, "walk", "end", "pass", env=host).returncode == 0
+    walked, app.saved, app.runner = app.runner[-1], False, []
+    zoomed = ddp_in(directory, "walk", "replay", "zoom", "--device", "runner-fake", env=host)
+    assert zoomed.returncode == 0 and app.runner == [walked] and walked[1]["from"] == 64, str(app.runner) + str(walked)
+    app.canvas = False
+    # Touches are drawn on the video of the device they were made on, also when one process makes them all; a stop
+    # that cannot write its file leaves the video for the next one.
+    filmed = ddp_in(directory, "batch", "tree --device runner-fake", "video start --device runner-fake",
+                    "tap 10,10 --device runner-fake", "video stop /proc/nowhere/a.mp4", "video stop kept/b.mp4", env=host)
+    assert filmed.stdout.count("video: ") + filmed.stderr.count("video: ") == 1 and "no touches by ddp" not in filmed.stdout, \
+        filmed.stdout + filmed.stderr
+    assert Path(directory, "kept", "b.mp4").read_text() == "a video" and not Path(directory, ".ddp", "video.json").exists(), \
+        filmed.stdout + filmed.stderr
     # An activate step replays as an activate of the same element, with its --action: never a point, which activate
     # refuses.
     app.saved = False
@@ -1225,6 +1255,14 @@ with tempfile.TemporaryDirectory() as directory:
     ddp_in(directory, "tap", second.group(1), "--device", "runner-fake", env=host)
     ddp_in(directory, "tap", "Delete [2]", "--device", "runner-fake", env=host)
     assert app.runner == [("input.tap", {"x": 50, "y": 425})] * 2, app.runner
+    # An activate of the second one replays on the second one.
+    assert ddp_in(directory, "walk", "start", "Press the second", "--device", "runner-fake", env=host).returncode == 0
+    ddp_in(directory, "activate", "Delete [2]", "--device", "runner-fake", env=host)
+    assert ddp_in(directory, "walk", "end", "pass", env=host).returncode == 0
+    app.runner = []
+    ddp_in(directory, "walk", "replay", "press-the-second", "--device", "runner-fake", env=host)
+    assert [(method, params["frame"]) for method, params in app.runner] == [("input.activate", [0, 400, 100, 50])], app.runner
+    app.runner = [("input.tap", {"x": 50, "y": 425})] * 2
     # A label two elements share names neither: no guess, the refs to pick from.
     either = ddp_in(directory, "tap", "Delete", "--device", "runner-fake", env=host)
     assert either.returncode == 1 and re.search(r"'Delete' names 2 elements: @e\d+ Button \"Delete\" \[0,300 100x50\], "
@@ -1568,7 +1606,7 @@ exit 0
 """)
     crash_adb.chmod(0o755)
     crashing = {"HOME": str(crash / "home"), "ANDROID_HOME": str(crash_sdk), "ANDROID_SDK_ROOT": str(crash_sdk),
-                "PATH": f"{crash_adb.parent}:{os.environ['PATH']}", "TMPDIR": str(crash / "tmp")}
+                "PATH": f"{crash_adb.parent}:{os.environ['PATH']}", "TMPDIR": str(crash / "tmp"), "USER": "me"}
     crash_run = str(crash / "run")
 
     def stop_fake_emulator():
@@ -1588,7 +1626,28 @@ exit 0
     assert (crash / "run" / ".ddp" / "emulator-5560.died.log").exists() and len((crash / "starts").read_text().splitlines()) == 2
     # mb-6zgn3: the overlay the crashed one held in the temp folder goes with it.
     assert not list((crash / "tmp" / "android-me").iterdir()), list((crash / "tmp" / "android-me").iterdir())
+    # Up again with no down in between: the dead emulator's entry goes, so nothing says the new one died.
+    again = ddp_in(crash_run, "up", "--platform", "android", "--min-free", "0", "--full", "--json", env=crashing)
+    mine = json.loads((crash / "run" / ".ddp" / "devices.json").read_text())
+    assert again.returncode == 0 and [device["device"] for device in mine] == ["emulator-5560"] and "boot_retried" not in mine[0], \
+        again.stdout + again.stderr + str(mine)
+    stop_fake_emulator()
+    down = ddp_in(crash_run, "down", "emulator-5560", env=crashing)
+    assert down.returncode == 0 and json.loads((crash / "run" / ".ddp" / "devices.json").read_text()) == [], down.stdout + down.stderr
+    # --background from a batch (as from ddp mcp) runs that up again, not the whole batch.
+    (crash / "starts").write_text("")
+    batched = ddp_in(crash_run, "batch", "up --platform android --min-free 0 --full --background --json", env=crashing)
+    assert batched.returncode == 0 and '"background": true' in batched.stdout, batched.stdout + batched.stderr
+    answer = ddp_in(crash_run, "up", "--join", "emulator-5560", env=crashing)
+    stop_fake_emulator()
+    assert answer.returncode == 0 and json.loads(answer.stdout)["device"] == "emulator-5560", answer.stdout + answer.stderr
+    assert len((crash / "starts").read_text().splitlines()) == 1, (crash / "starts").read_text()
     ddp_in(crash_run, "down", "emulator-5560", env=crashing)
+    # One that was killed before it could answer is said at once, not after 20 minutes.
+    held = crash / "home" / ".ddp" / "up-background"
+    (held / "emulator-5570.json").write_text(json.dumps({"port": 5570, "started": 0, "pid": 2 ** 22 + 1}))
+    killed = ddp_in(crash_run, "up", "--join", "emulator-5570", env=crashing)
+    assert killed.returncode == 1 and "ended without an answer" in killed.stderr and not list(held.iterdir()), killed.stdout + killed.stderr
     (crash / "starts").write_text("")
     (crash / "die-with").write_text("exit")
     exited = ddp_in(crash_run, "up", "--platform", "android", "--min-free", "0", "--full", "--json", env=crashing)
